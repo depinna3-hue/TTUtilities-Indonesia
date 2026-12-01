@@ -23,6 +23,42 @@ _FILLER_WORDS = {
     "cowo", "cowok", "pria", "wanita", "instrumental", "minus",
 }
 
+# Kata-kata di judul yang menandakan video BUKAN lagu — contoh dari
+# Alpha Music Bot (fungsi _songlike di netfix.py, file apk-extract/
+# assets/netfix.py dari aplikasi Alpha): "full movie, episode, full
+# album, compilation, non-stop, jam-an, podcast, trailer, reaction"
+# + durasi 45-900 detik. Ditambah kata Indonesia: berita, tutorial,
+# vlog, wawancara, dokumenter, ceramah, kompilasi, dll. Dipakai buat
+# menyaring hasil pencarian DAN rekomendasi autoplay supaya video
+# berita/tutorial/vlog tidak ikut diputar (bukti: cari "poppy mercury
+# surat undangan" lalu pencet N malah dapat video berita "Mengenang
+# Perjalanan Karier dan Kepergian Cepat Poppy Mercury || Mega Musik
+# Dalam Berita").
+_BAD_TITLE_WORDS = re.compile(
+    r"(?i)\b(full\s*movie|episode|full\s*album|kompilasi|compilation|"
+    r"non[\s-]?stop|\d+\s*(hour|hr|jam|menit)s?|podcast|trailer|reaction|"
+    r"berita|news|tutorial|vlog|wawancara|interview|dokumenter|documentary|"
+    r"ceramah|khutbah|pengajian|live\s*streaming)\b"
+)
+
+def _looks_like_song(title, duration=None):
+    """Apakah hasil ini kelihatan seperti SATU lagu (cara Alpha Music
+    Bot: _songlike)? Tolak judul yang menandakan video bukan-musik
+    dan durasi di luar 45-900 detik (tolak Shorts dan video panjang).
+    Durasi None = tidak diketahui, cuma pakai filter judul."""
+    if not title:
+        return False
+    if _BAD_TITLE_WORDS.search(title):
+        return False
+    if duration is not None:
+        try:
+            d = float(duration)
+        except (TypeError, ValueError):
+            d = None
+        if d is not None and not (45 <= d <= 900):
+            return False
+    return True
+
 def _song_key(title):
     """Judul inti lagu: huruf kecil, tanpa tanda baca, tanpa isi kurung,
     tanpa kata pengisi, dan tanpa akhiran milik (-ku/-mu/-nya) supaya
@@ -162,6 +198,15 @@ class Player(mpv.MPV):
         def search_thread():
             results = []
             seen_titles = set()
+            # Hasil yang ditolak filter lagu (bukan-musik) — dipakai
+            # sebagai cadangan kalau SEMUA hasil ditolak, supaya
+            # pengguna tetap dapat sesuatu (cara Alpha: kalau tidak ada
+            # yang kelihatan seperti lagu, pakai hasil pertama).
+            rejected = []
+            # Aturan Alpha (_songlike): kalau kata yang dicari sendiri
+            # mengandung kata penanda bukan-musik (mis. pengguna memang
+            # cari "podcast"), jangan saring judulnya.
+            filter_titles = not _BAD_TITLE_WORDS.search(query or "")
             try:
                 # Cari di YouTube MUSIC dulu supaya hasilnya cuma lagu —
                 # ytsearch biasa sering mengembalikan video bukan-musik
@@ -194,6 +239,16 @@ class Player(mpv.MPV):
                             continue
                         title = entry.get("title") or ""
                         if link:
+                            # Saring video bukan-musik (cara Alpha Music
+                            # Bot: _songlike) — tolak judul berita /
+                            # tutorial / vlog / podcast / trailer /
+                            # reaction / film panjang, dan durasi di luar
+                            # 45-900 detik. Video berita "Mengenang
+                            # Perjalanan Karier ... Poppy Mercury ||
+                            # Mega Musik Dalam Berita" tertolak di sini.
+                            if filter_titles and not _looks_like_song(title, entry.get("duration")):
+                                rejected.append({"title": title, "link": link})
+                                continue
                             # Hapus duplikat lagu: pencarian lagu spesifik sering
                             # mengembalikan lagu YANG SAMA dari banyak pengunggah
                             # dengan judul beda-beda ("Merayu Tuhan", "Merayu
@@ -235,6 +290,13 @@ class Player(mpv.MPV):
                         print(f"[search] ytsearch tambahan gagal ({yt_err})")
             except Exception as e:
                 print(f"Error searching YouTube: {e}")
+            # Kalau SEMUA hasil ditolak filter lagu, pakai hasil yang
+            # ditolak itu (cara Alpha: kalau tidak ada yang kelihatan
+            # seperti lagu, pakai hasil pertama) — supaya pengguna tetap
+            # dapat sesuatu, bukan "tidak ditemukan".
+            if not results and rejected:
+                print(f"[search] semua {len(rejected)} hasil ditolak filter lagu; pakai hasil apa adanya")
+                results = rejected[:10]
             if callback:
                 callback(results)
 
@@ -304,6 +366,10 @@ class Player(mpv.MPV):
             seen_ids.add(vid)
             title = (track.get("title") or "").strip()
             if not title:
+                continue
+            # Saring judul bukan-musik (cara Alpha: _songlike) — radio
+            # YouTube Musik pun bisa kecampur video berita/tutorial.
+            if _BAD_TITLE_WORDS.search(title):
                 continue
             artists = track.get("artists") or []
             artist_names = [ (a or {}).get("name", "") for a in artists if isinstance(a, dict) ]
@@ -393,6 +459,10 @@ class Player(mpv.MPV):
                 if not link or "watch?v=" not in link:
                     continue
                 title = entry.get("title") or ""
+                # Saring video bukan-musik (cara Alpha: _songlike) —
+                # Mix biasa bisa kecampur berita/tutorial/vlog.
+                if title and not _looks_like_song(title, entry.get("duration")):
+                    continue
                 if title:
                     results.append({"title": title, "link": link})
                 if len(results) >= 20:
