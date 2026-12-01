@@ -527,6 +527,27 @@ _PICKER_MIX_ORDER = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
 _PICKER_ARTIST_ORDER = (2, 5, 3, 6, 7, 12, 4, 13, 9, 10, 0, 11, 1, 8)
 _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
+# Perbaikan kecepatan (prefetch + cache URL stream): selagi satu lagu
+# bunyi, 2 lagu berikutnya disiapkan di latar (ekstrak URL + unduh
+# file audio) supaya pas gilirannya tiba langsung bunyi dari file
+# lokal — cara MediaStreamer, tanpa mengubah perilaku yang terlihat
+# pengguna (perintah, konfirmasi, filter, ranking, picker tetap sama).
+_PREFETCH_COUNT = 2                 # Berapa lagu berikutnya disiapkan.
+_PREFETCH_CACHE_DIR = "/tmp/ttutils-cache"  # Folder file lagu prefetch.
+_PREFETCH_KEEP = 3                  # Simpan 3 file cache terbaru saja.
+_STREAM_URL_TTL = 6 * 3600          # URL stream hasil ekstrak berlaku 6 jam.
+
+def _video_id_from_link(link):
+    """Ambil video_id YouTube dari tautan watch/music (11 karakter).
+    Kembalikan "" kalau tidak ada."""
+    if not link or "watch?v=" not in link:
+        return ""
+    try:
+        vid = link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
+    except (AttributeError, IndexError):
+        return ""
+    return vid if _YT_ID_RE.match(vid) else ""
+
 class _DiskHistory:
     """Riwayat lagu autoplay di file disk (per server — bot ini satu
     server). Isi: id video + channel + judul, dipisah tab. Lagu yang
@@ -1208,6 +1229,13 @@ class Player(mpv.MPV):
         # untuk SEMUA pemutaran musik, baik jalur stream maupun file
         # unduhan (fallback), karena filter menempel di mpv-nya.
         self.af = "loudnorm=I=-14:TP=-1.5:LRA=11"
+        # Perbaikan kecepatan (fix 5): mpv buffering kecil supaya cepat
+        # bunyi — cache 2 detik (bawaan 10) + readahead 1 detik. Hanya
+        # memengaruhi buffering, BUKAN rantai suara (loudnorm + volume
+        # di atas tidak berubah). Buat file lokal (prefetch) mpv memang
+        # langsung bunyi; buat stream, jeda buffering ikut mengecil.
+        self.cache_secs = 2
+        self.demuxer_readahead_secs = 1
         self.current_link=None
         self.search_results = {}
         self.current_search_index = 0
@@ -1278,6 +1306,23 @@ class Player(mpv.MPV):
             **_YDL_COOKIES,
         })
         self._downloaded_file = None
+        # Perbaikan kecepatan: cache URL stream (fix 3) + prefetch lagu
+        # berikutnya (fix 2). _stream_url_cache: video_id -> {"info":
+        # {...}, "expires": ts} (URL berlaku 6 jam). _prefetched:
+        # video_id -> {"file", "title", "link", "id"} (file lokal siap
+        # putar). _prefetch_ydl: downloader sendiri buat thread prefetch
+        # (instance yt-dlp dipakai satu thread saja supaya aman).
+        self._stream_url_cache = {}
+        self._prefetched = {}
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_busy = False
+        self._prefetch_ydl = yt_dlp.YoutubeDL({
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
+            'noplaylist': True,
+            'quiet': True,
+            'outtmpl': _PREFETCH_CACHE_DIR + '/%(id)s.%(ext)s',
+            **_YDL_COOKIES,
+        })
         # Lightweight client used only for searching (flat extraction: no
         # per-video info fetch). youtube-search-python is unmaintained and
         # broken, so search goes through yt-dlp's ytsearch instead.
@@ -1436,9 +1481,12 @@ class Player(mpv.MPV):
                 except Exception as _ytm_err:
                     print(f"[search] ytmusicapi songs gagal ({_ytm_err}); lanjut yt-dlp")
                 # TIER 2 — yt-dlp YouTube Music (cara lama), cuma kalau
-                # Tier 1 kurang dari 10 hasil.
+                # Tier 1 kurang dari 5 hasil sesudah saring/dedup.
+                # Ambang 5 (bukan 10): Tier 1 yang memberi 5+ lagu
+                # sudah cukup buat /p + N; Tier 2/3 cuma buang ~5 detik
+                # mengekstrak ulang lagu yang sama (dedup membuangnya).
                 info = None
-                if len(results) < 10:
+                if len(results) < 5:
                     try:
                         from urllib.parse import quote_plus
                         ytm_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
@@ -1452,11 +1500,11 @@ class Player(mpv.MPV):
                 # cuma 6) — lagu aslinya bisa tidak masuk daftar (mis.
                 # cari "luruh cintaku sonia" cuma dapat 6, yang pertama
                 # malah cover Amanda Atilla, bukan lagu aslinya).
-                # Kalau hasilnya kurang dari 10, lengkapi dengan ytsearch
+                # Kalau hasilnya kurang dari 5, lengkapi dengan ytsearch
                 # biasa (20 hasil) supaya lagu aslinya punya peluang
                 # muncul; hasil YouTube Music tetap di depan, hasil
                 # ytsearch cuma tambahan di belakang.
-                if len(results) < 10:
+                if len(results) < 5:
                     try:
                         info2 = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
                         if info2 and info2.get("entries"):
@@ -1762,6 +1810,136 @@ class Player(mpv.MPV):
             })
         return rows
 
+    # -- perbaikan kecepatan: cache URL stream + prefetch --
+    def _extract_stream_info(self, link):
+        """Ekstrak info stream pakai cache URL (fix 3): URL stream hasil
+        yt-dlp berlaku ~6 jam, jadi kalau lagu yang sama diminta lagi
+        dalam 6 jam, pakai URL tersimpan tanpa ekstrak ulang (~5-9 detik
+        hemat). URL kedaluwarsa dibuang dan diekstrak ulang. Info yang
+        disimpan cuma field yang dipakai play_stream (url/title/id/
+        protocol/ext) supaya ringan."""
+        vid = _video_id_from_link(link)
+        if vid:
+            hit = self._stream_url_cache.get(vid)
+            if hit and hit.get("expires", 0) > time.time():
+                print(f"[player] cache URL stream dipakai: {vid}")
+                return dict(hit["info"])
+        info = self.ydl.extract_info(link, download=False)
+        if vid and info and info.get("url"):
+            # Bersihkan entri kedaluwarsa supaya cache tidak membesar.
+            now = time.time()
+            for key in [k for k, v in self._stream_url_cache.items()
+                        if v.get("expires", 0) <= now]:
+                del self._stream_url_cache[key]
+            self._stream_url_cache[vid] = {
+                "info": {"url": info["url"],
+                         "title": info.get("title", ""),
+                         "id": info.get("id", vid),
+                         "protocol": info.get("protocol", ""),
+                         "ext": info.get("ext", ""),
+                         "_type": "video"},
+                "expires": now + _STREAM_URL_TTL,
+            }
+        return info
+
+    def prefetch_tracks(self, tracks):
+        """Siapkan lagu-lagu berikutnya di latar (fix 2): ekstrak URL +
+        unduh file audio ke /tmp/ttutils-cache supaya pas gilirannya
+        tiba, lagu langsung bunyi dari file lokal tanpa nunggu ekstrak
+        (~5-9 detik) + buffering mpv (~2-5 detik). Diam-diam: tanpa
+        pesan ke channel/PM, tanpa mengubah antrean. Cuma 2 lagu
+        pertama yang belum disiapkan; kalau thread prefetch sudah
+        jalan, panggilan ini dilewati (pemicu berikutnya yang akan
+        menyiapkan sisanya)."""
+        if not tracks:
+            return
+        wanted = []
+        with self._prefetch_lock:
+            if self._prefetch_busy:
+                return
+            for t in (tracks or []):
+                link = (t or {}).get("link", "")
+                vid = _video_id_from_link(link)
+                if not vid or vid in self._prefetched:
+                    continue
+                if link and link == self.current_link:
+                    continue
+                wanted.append((vid, (t or {}).get("title", ""), link))
+                if len(wanted) >= _PREFETCH_COUNT:
+                    break
+            if wanted:
+                self._prefetch_busy = True
+        if not wanted:
+            return
+        threading.Thread(target=self._prefetch_worker, args=(wanted,),
+                         daemon=True).start()
+
+    def _prefetch_worker(self, wanted):
+        """Thread latar prefetch: unduh tiap lagu ke cache. Gagal
+        prefetch (video dihapus / YouTube menolak / disk penuh) cuma
+        dicatat — lagu itu nanti diputar lewat jalur biasa, lagu yang
+        sedang bunyi tidak terganggu."""
+        try:
+            try:
+                os.makedirs(_PREFETCH_CACHE_DIR, exist_ok=True)
+            except OSError as e:
+                print(f"[prefetch] folder cache gagal dibuat ({e})")
+                return
+            for vid, title, link in wanted:
+                try:
+                    with self._prefetch_lock:
+                        if vid in self._prefetched:
+                            continue
+                    self._prefetch_ydl.download([link])
+                    cands = sorted(glob.glob(os.path.join(
+                        _PREFETCH_CACHE_DIR, f"{vid}.*")))
+                    if not cands:
+                        print(f"[prefetch] file {vid} tidak ketemu "
+                              f"sesudah unduh")
+                        continue
+                    local = cands[-1]
+                    with self._prefetch_lock:
+                        self._prefetched[vid] = {
+                            "file": local, "title": title,
+                            "link": link, "id": vid}
+                    print(f"[prefetch] siap: {title or vid} -> {local}")
+                except Exception as e:
+                    print(f"[prefetch] gagal {vid} ({e})")
+            self._prefetch_cleanup()
+        finally:
+            with self._prefetch_lock:
+                self._prefetch_busy = False
+
+    def _prefetch_cleanup(self):
+        """Hapus file cache lama; simpan 3 file terbaru saja (file yang
+        sedang diputar termasuk yang terbaru, jadi aman)."""
+        try:
+            files = sorted(
+                glob.glob(os.path.join(_PREFETCH_CACHE_DIR, "*.*")),
+                key=lambda p: os.path.getmtime(p))
+            for old in files[:-_PREFETCH_KEEP]:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _take_prefetched(self, video_id):
+        """Ambil entri prefetch buat video_id (sekali pakai). Kembalikan
+        dict {file, title, link, id} atau None. File TIDAK dihapus di
+        sini (masih diputar); cleanup berkala yang menghapusnya."""
+        if not video_id:
+            return None
+        with self._prefetch_lock:
+            return self._prefetched.pop(video_id, None)
+
+    def clear_prefetch(self):
+        """Buang daftar prefetch (mis. musik di-stop / antrean diganti).
+        File di disk dibiarkan; cleanup berkala menghapusnya."""
+        with self._prefetch_lock:
+            self._prefetched.clear()
+
     def play_stream(self, link, by_user=False):
         """Plays the audio stream using yt_dlp. by_user=True kalau lagu
         ini dipilih langsung oleh pengguna (/p, /u, N, B, riwayat) —
@@ -1770,17 +1948,33 @@ class Player(mpv.MPV):
         seed' supaya picker tidak mengulang artis yang baru diputar."""
         try:
             print(f"[player] play_stream mulai: {link}")
-            info = self.ydl.extract_info(link, download=False)
-            # Pengaman: kalau yang diekstrak ternyata playlist/channel (mis.
-            # lewat /u dengan tautan channel), ambil video pertamanya saja
-            # supaya tidak mengekstrak puluhan video dan tidak bunyi.
-            if info.get('_type') == 'playlist' and info.get('entries'):
-                first = next((e for e in info['entries'] if e), None)
-                if first:
-                    info = first
-            direct_link = info['url']
-            self._media_title = info['title']
-            print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
+            # Jalur cepat (fix 4): file lokal hasil prefetch sudah siap —
+            # putar langsung tanpa ekstrak (~5-9 detik) dan tanpa
+            # buffering jaringan (~2-5 detik). Lagu /p pertama (belum
+            # ada prefetch) tetap lewat jalur stream di bawah.
+            _pref = self._take_prefetched(_video_id_from_link(link))
+            if _pref and os.path.exists(_pref["file"]):
+                print(f"[player] putar file prefetch: {_pref['file']}")
+                info = {"id": _pref.get("id", ""),
+                        "title": _pref.get("title", ""),
+                        "url": "", "protocol": "file",
+                        "ext": os.path.splitext(_pref["file"])[1].lstrip("."),
+                        "_type": "video"}
+                direct_link = _pref["file"]
+                self._media_title = info['title']
+            else:
+                # Jalur biasa: ekstrak URL stream (pakai cache fix 3).
+                info = self._extract_stream_info(link)
+                # Pengaman: kalau yang diekstrak ternyata playlist/channel (mis.
+                # lewat /u dengan tautan channel), ambil video pertamanya saja
+                # supaya tidak mengekstrak puluhan video dan tidak bunyi.
+                if info.get('_type') == 'playlist' and info.get('entries'):
+                    first = next((e for e in info['entries'] if e), None)
+                    if first:
+                        info = first
+                direct_link = info['url']
+                self._media_title = info['title']
+                print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
             self.is_playing = True
             # Catat waktu mulai + info lagu supaya kalau mpv gagal memuat
             # stream-nya diam-diam (mis. YouTube 403 karena mpv tidak

@@ -1392,6 +1392,9 @@ class TTUtilities(TeamTalk):
                     # (Putri Gisella -> Andika Mahesa) — tidak perlu
                     # menunggu daftar habis dulu.
                     self._maybe_fetch_recommendations()
+                    # Prefetch: siapkan 2 lagu berikutnya di latar supaya
+                    # N / autoplay berikutnya langsung bunyi dari file.
+                    self._prefetch_upcoming()
                     # Kalau perintah dari PM, konfirmasi ke PM (ala MediaStreamer);
                     # kalau dari channel, umumkan ke channel hanya bila music_announce nyala.
                     if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
@@ -1451,6 +1454,7 @@ class TTUtilities(TeamTalk):
                     self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_video_title} \U0001f3b5"))
                     self.loading_new_track = False
+                    self._prefetch_upcoming()
                 else:
                     self.privateMessage(textmessage.nFromUserID, "Kamu sudah sampai di akhir hasil pencarian.")
             else:
@@ -1478,6 +1482,7 @@ class TTUtilities(TeamTalk):
                     self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {previous_video_title} \U0001f3b5"))
                     self.loading_new_track = False
+                    self._prefetch_upcoming()
                 else:
                     self.privateMessage(textmessage.nFromUserID, "Kamu sudah ada di awal hasil pencarian.")
             else:
@@ -1497,6 +1502,7 @@ class TTUtilities(TeamTalk):
             self.player.current_link=None
             self.player.search_results = {}
             self.player.current_search_index = 0
+            self.player.clear_prefetch()
             self.enableVoiceTransmission(False)
             if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
                 self.privateMessage(textmessage.nFromUserID, "Playback dihentikan.")
@@ -1709,6 +1715,45 @@ class TTUtilities(TeamTalk):
         # Autoplay ala Rocky: kalau sisa lagu tinggal sedikit, ambil
         # rekomendasi lagu mirip di latar supaya daftar terus terisi.
         self._maybe_fetch_recommendations()
+        # Prefetch: siapkan 2 lagu berikutnya di latar supaya jeda
+        # antar lagu autoplay hilang (langsung bunyi dari file).
+        self._prefetch_upcoming()
+
+    def _prefetch_upcoming(self, count=2):
+        """Prefetch (diam-diam) lagu-lagu berikutnya di antrean supaya
+        pas gilirannya tiba langsung bunyi dari file lokal (fix 2).
+        Ambil 2 lagu BERIKUTNYA yang lagunya beda dari lagu sekarang
+        (aturan yang sama kayak tombol N) — muter keliling daftar kalau
+        perlu. Tanpa pesan, tanpa mengubah antrean."""
+        try:
+            results = self.player.search_results or []
+            if not results:
+                return
+            idx = self.player.current_search_index
+            current_title = ""
+            try:
+                current_title = results[idx].get("title", "")
+            except (IndexError, AttributeError, TypeError):
+                return
+            upcoming = []
+            total = len(results)
+            step = 1
+            while len(upcoming) < count and step <= total:
+                item = results[(idx + step) % total]
+                title = item.get("title", "")
+                # Beda dari lagu sekarang DAN beda dari yang sudah dipilih
+                # (dua varian lagu yang sama tidak boleh mengisi 2 slot —
+                # tombol N melewati varian yang sama, jadi slot kedua
+                # terbuang kalau isinya varian lagu yang sama).
+                if (not _same_song(title, current_title) and not any(
+                        _same_song(title, prev.get("title", ""))
+                        for prev in upcoming)):
+                    upcoming.append(item)
+                step += 1
+            if upcoming:
+                self.player.prefetch_tracks(upcoming)
+        except (AttributeError, TypeError):
+            return
 
     def _maybe_fetch_recommendations(self):
         """Autoplay ala Rocky/MediaStreamer: kalau autoplay nyala, ambil
@@ -1806,6 +1851,9 @@ class TTUtilities(TeamTalk):
                     added += 1
                 if added:
                     print(f"[autoplay] rekomendasi: +{added} lagu baru (daftar kini {len(self.player.search_results)} lagu)")
+                    # Lagu baru disisipkan tepat sesudah lagu sekarang —
+                    # langsung prefetch supaya gilirannya nanti instan.
+                    self._prefetch_upcoming()
             finally:
                 self._fetching_recommendations = False
 
