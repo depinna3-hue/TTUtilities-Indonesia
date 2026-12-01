@@ -592,7 +592,10 @@ class TTUtilities(TeamTalk):
                 self.badword_warnings[sender_id] = count
                 sender_nickname = ttstr(self.getUser(sender_id).szNickname) if self.getUser(sender_id) else sender_username
                 if count < 3:
-                    self.send_message(f"⚠️ {sender_nickname}, jangan pakai kata kasar di sini ya. Peringatan {count}/3 — kalau sampai 3 kali, kamu ditendang dari channel.")
+                    if count == 1:
+                        self.send_message(f"Hai {sender_nickname}, jangan pakai kata kasar di sini ya, aku jadi sedih. Ini peringatan 1/3, yuk ngobrol yang baik-baik aja! 💕")
+                    else:
+                        self.send_message(f"{sender_nickname}, ini peringatan 2/3 ya. Sekali lagi pakai kata kasar, aku terpaksa tendang kamu dari channel. Yuk dijaga omongannya! 💕")
                     return
                 # Pelanggaran ke-3: tendang (mode 1) atau ban + tendang (mode 2).
                 self.badword_warnings[sender_id] = 0
