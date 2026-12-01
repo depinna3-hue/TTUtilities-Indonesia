@@ -1938,6 +1938,31 @@ _YDL_PLAYER_EXTRACTOR_ARGS = {
     },
 }
 
+# Runtime JS buat tantangan sig/n YouTube: QuickJS ganti Deno
+# (PERCOBAAN, 2 Des 2026 — Emon: "coba dulu aja, jangan langsung
+# gegabah"). Bukti log Railway a56fee7a 2 Des 06:12 WIB ("Pelangi Tak
+# Berwarna", play_stream 23:12:34.679Z → mpv.play 23:12:46.208Z =
+# 11,5 dtk): Deno 4,4 dtk — biaya tunggal terbesar yang tersisa
+# (cold start + kompilasi ulang JS --no-code-cache di CPU Railway).
+# qjs (quickjs-ng 0.18.0, binary ~1,4 MB) di VM: cold start 3 mdtk
+# vs Deno 38 mdtk (~13x) + solver EJS sintetis 0,032 dtk vs Deno
+# 0,073 dtk (~2,2x) — angka live HARUS dibuktikan sesudah deploy.
+# Hanya 'quickjs' yang diaktifkan: preferensi yt-dlp Deno 1000 >
+# QuickJS 850 (jsc/_builtin/deno.py vs quickjs.py), jadi kalau Deno
+# ikut diaktifkan, Deno selalu menang; satu-satunya cara QuickJS jadi
+# utama adalah Deno TIDAK ada di dict ini (default yt-dlp adalah
+# {'deno': {}} — YoutubeDL.py:740). TANPA FALLBACK: kalau qjs gagal
+# menyelesaikan tantangan JS, tidak ada provider lain yang tersedia
+# dan /p rusak total (tidak ada URL stream). Ini risiko yang disadari;
+# rollback = deploy ulang dari commit 11fda29. Binary qjs dipasang
+# Dockerfile ke /usr/local/bin (on PATH); yt-dlp mendeteksinya via
+# `qjs --help` (nama quickjs-ng, versi 0.18.0 >= 0.12.0 minimum
+# rekomendasi, utils/_jsruntime.py + jsc/_builtin/quickjs.py).
+# Dipakai di _ydl_opts (stream + warm), download_ydl, _verify_ydl,
+# _prefetch_ydl. TIDAK dipakai di recommend_ydl/search_ydl
+# (extract_flat, tidak ada info per video, tidak ada tantangan JS).
+_YDL_JS_RUNTIMES = {'quickjs': {}}
+
 class Player(mpv.MPV):
     config_handler = ConfigHandler()
     def __init__(self, *args, **kwargs):
@@ -2062,6 +2087,7 @@ class Player(mpv.MPV):
             'extract-audio': True,
             'audio-format': 'm4a',
             'extractor_args': _YDL_PLAYER_EXTRACTOR_ARGS,
+            'js_runtimes': _YDL_JS_RUNTIMES,
             **_YDL_COOKIES,
         }
         # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
@@ -2082,6 +2108,7 @@ class Player(mpv.MPV):
             'quiet': True,
             'outtmpl': '/tmp/ttutils-audio-%(id)s.%(ext)s',
             'extractor_args': _YDL_PLAYER_EXTRACTOR_ARGS,
+            'js_runtimes': _YDL_JS_RUNTIMES,
             **_YDL_COOKIES,
         })
         # Ekstraktor rekomendasi (Mix YouTube): tanpa noplaylist supaya
@@ -2105,6 +2132,7 @@ class Player(mpv.MPV):
             'noplaylist': True,
             'skip_download': True,
             'socket_timeout': 15,
+            'js_runtimes': _YDL_JS_RUNTIMES,
             **_YDL_COOKIES,
         })
         self._downloaded_file = None
@@ -2130,6 +2158,7 @@ class Player(mpv.MPV):
             'quiet': True,
             'outtmpl': _PREFETCH_CACHE_DIR + '/%(id)s.%(ext)s',
             'extractor_args': _YDL_PLAYER_EXTRACTOR_ARGS,
+            'js_runtimes': _YDL_JS_RUNTIMES,
             **_YDL_COOKIES,
         })
         # Lightweight client used only for searching (flat extraction: no
