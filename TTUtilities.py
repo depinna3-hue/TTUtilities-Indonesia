@@ -2512,6 +2512,16 @@ if __name__ == "__main__":
                         format='%(asctime)s - %(levelname)s - %(message)s')
     bot = TTUtilities()
 
+    try:
+        # Kontrol Telegram (Kontrol Istana): kendalikan 6 robot lewat
+        # tombol Telegram. Kalau token Telegram tidak ada, thread
+        # tidak jalan (bot TeamTalk tetap jalan normal).
+        from bot.telegram_control import _get_telegram_control
+
+        _get_telegram_control(bot).start()
+    except Exception:
+        logging.debug("Kontrol Telegram: gagal mulai thread", exc_info=True)
+
     messages = load_messages("messages.txt")
     message_thread = threading.Thread(target=bot.send_broadcast_messages_at_intervals, args=(messages, bot.bot_config["random_message_interval"]))
     message_thread.start()
