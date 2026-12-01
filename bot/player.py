@@ -425,18 +425,32 @@ def _is_version(title):
                       "remaster", "remastered", "extended", "radio edit", "edit")
 
 # ---------------------------------------------------------------------------
-# Rantai filter audio mpv (batch 2 overhaul: lirik + crossfade + EQ/efek)
+# Rantai filter audio mpv (batch 2 overhaul: lirik + crossfade + EQ/efek;
+# perbaikan audio: gain + limiter ala Parekoy supaya sekeras Alfia)
 # — dibangun dinamis dari setting yang tersimpan. `af` di mpv sekarang
-# cuma loudnorm (cara Parekoy: semua lagu dipaksa ke -14 LUFS supaya
-# kerasnya rata). Setelah batch ini, rantai = loudnorm (selalu) + EQ
-# (kalau preset bukan flat) + atempo (kalau kecepatan bukan 1.0) +
-# afade (kalau crossfade > 0: fade-in 2 detik di awal + fade-out di
-# akhir lagu kalau durasinya diketahui). Urutan: loudnorm dulu (ratakan
-# kerasnya), lalu EQ (bentuk suara), lalu atempo (kecepatan), lalu
-# afade (memudar) — afade di akhir supaya fade-nya dihitung dari suara
-# yang sudah diratakan + di-EQ.
+# loudnorm (cara Parekoy: semua lagu dipaksa ke -14 LUFS supaya
+# kerasnya rata) + gain + limiter (selalu aktif, bukan setting).
+# Rantai = loudnorm (selalu) + EQ (kalau preset bukan flat) + atempo
+# (kalau kecepatan bukan 1.0) + afade (kalau crossfade > 0: fade-in 2
+# detik di awal + fade-out di akhir lagu kalau durasinya diketahui) +
+# gain +6 dB (selalu) + limiter (selalu, paling akhir). Urutan:
+# loudnorm dulu (ratakan kerasnya), lalu EQ (bentuk suara), lalu
+# atempo (kecepatan), lalu afade (memudar), lalu gain (naikkan ke skala
+# penuh), lalu limiter (tahan puncak) — limiter di akhir supaya
+# menangkap puncak sesudah semua filter lain.
 # ---------------------------------------------------------------------------
 _LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
+
+# Gain + limiter (perbaikan audio — menyamai Alfia/Parekoy).
+# _GAIN: +6 dB sesudah loudnorm (menyamai maks Alfia 2,0x = +6 dB).
+# _LIMITER: alimiter ceiling -1 dBFS (0,891, cara Parekoy).
+# `level=false` WAJIB: bawaan alimiter `level=true` (auto level) memberi
+# makeup gain yang mendorong puncak kembali ke 0 dBFS (terbukti di
+# ffmpeg lokal 8.1.2: puncak +3 dB -> 0,00 dB dengan level=true,
+# -1,00 dB dengan level=false) — jadi tanpa level=false, ceiling
+# -1 dBFS tidak jalan dan limiter tidak menahan apa-apa.
+_GAIN = "volume=6dB"
+_LIMITER = "alimiter=limit=0.891:level=false"
 
 # Preset EQ: daftar (frekuensi Hz, gain dB) per preset. Dipakai filter
 # mpv `equalizer` (satu filter per band; width_type/width pakai bawaan
@@ -472,7 +486,10 @@ def _build_audio_chain(eq_preset="flat", speed=1.0, crossfade_secs=0,
     > 0 (fade-in 2 detik di awal; fade-out sepanjang crossfade di
     akhir lagu kalau durasinya diketahui dan lagunya cukup panjang —
     durasi harus > crossfade + 5 detik supaya fade-out tidak mulai
-    sebelum lagu benar-benar berjalan)."""
+    sebelum lagu benar-benar berjalan). Gain +6 dB dan limiter SELALU
+    ada di akhir (bukan setting) — loudnorm meratakan ke -14 LUFS,
+    gain menaikkan ke skala penuh (menyamai maks Alfia), limiter
+    menahan puncak di -1 dBFS supaya tidak distorsi."""
     parts = [_LOUDNORM]
     for freq, gain in _EQ_PRESETS.get(eq_preset or "flat", []):
         parts.append(f"equalizer=f={freq}:g={gain}")
@@ -495,6 +512,11 @@ def _build_audio_chain(eq_preset="flat", speed=1.0, crossfade_secs=0,
         if dur is not None and dur > crossfade_secs + 5:
             parts.append(
                 f"afade=t=out:st={dur - crossfade_secs:g}:d={crossfade_secs}")
+    # Gain + limiter SELALU aktif (bukan setting) — cara Parekoy.
+    # Limiter PALING AKHIR supaya menangkap puncak sesudah semua
+    # filter lain (EQ/atempo/afade/gain).
+    parts.append(_GAIN)
+    parts.append(_LIMITER)
     return ",".join(parts)
 
 
@@ -1820,9 +1842,17 @@ class Player(mpv.MPV):
         self.volume=self.playback_config['default_volume']
         # Rantai pengeras suara (cara Parekoy): loudnorm memaksa semua
         # lagu ke -14 LUFS supaya kerasnya rata dan tidak ada lagu yang
-        # pelan sendiri. Dipasang di mpv lewat properti 'af' — berlaku
-        # untuk SEMUA pemutaran musik, baik jalur stream maupun file
-        # unduhan (fallback), karena filter menempel di mpv-nya.
+        # pelan sendiri, lalu gain +6 dB menaikkan ke skala penuh
+        # (menyamai maks Alfia), lalu limiter menahan puncak di -1 dBFS
+        # supaya tidak distorsi. Dipasang di mpv lewat properti 'af' —
+        # berlaku untuk SEMUA pemutaran musik, baik jalur stream maupun
+        # file unduhan (fallback), karena filter menempel di mpv-nya.
+        # BATASAN yang diketahui: properti volume mpv (50/100/130)
+        # diterapkan mpv SESUDAH rantai `af` (dengan soft-clipping
+        # bawaan mpv), jadi limiter di `af` tidak menjamin puncak
+        # sesudah boost volume 130 — tapi boost itu kecil dan mpv
+        # melembutkan clipping-nya; jangan coba "memperbaiki" dengan
+        # mengubah volume mpv.
         # Setting audio (crossfade/EQ/kecepatan, batch 2) tersimpan di
         # file — dibaca di sini supaya sesudah restart bot, setting
         # yang terakhir dipakai tetap berlaku. Rantai `af` dibangun
@@ -1990,10 +2020,11 @@ class Player(mpv.MPV):
 
     def _apply_audio_chain(self, duration=None):
         """Bangun ulang rantai `af` dari setting sekarang (loudnorm +
-        EQ + atempo + afade) dan pasang ke mpv. Dipanggil saat setting
-        berubah dan sebelum tiap lagu diputar (supaya fade-out memakai
-        durasi lagu itu). Kalau duration tidak dikasih, pakai durasi
-        lagu yang sedang diputar (self._current_info) kalau ada."""
+        EQ + atempo + afade + gain + limiter) dan pasang ke mpv.
+        Dipanggil saat setting berubah dan sebelum tiap lagu diputar
+        (supaya fade-out memakai durasi lagu itu). Kalau duration tidak
+        dikasih, pakai durasi lagu yang sedang diputar
+        (self._current_info) kalau ada."""
         if duration is None:
             try:
                 duration = (getattr(self, "_current_info", None) or {}).get("duration")
