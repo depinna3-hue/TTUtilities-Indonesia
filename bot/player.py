@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from bot.config_handler import ConfigHandler
 import yt_dlp
 
@@ -104,6 +105,10 @@ class Player(mpv.MPV):
         self.search_results = {}
         self.current_search_index = 0
         self.recent_history = {}
+        # Riwayat videoId lagu yang sudah diputar (maks 50) — dipakai
+        # validasi rekomendasi autoplay supaya lagu yang sama tidak
+        # diputar berulang-ulang.
+        self._played_video_ids = deque(maxlen=50)
         self.end_callback = None
         self.set_output_device()
         # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
@@ -236,53 +241,165 @@ class Player(mpv.MPV):
         threading.Thread(target=search_thread).start()  # Run search in a new thread
 
     def fetch_recommendations(self, video_id, callback=None):
-        """Ambil rekomendasi lagu mirip lewat playlist Mix YouTube
-        (RD + video_id) — cara autoplay Rocky/MediaStreamer: daftar lagu
-        terus diisi lagu baru supaya musik tidak pernah habis dan tidak
-        mengulang lagu yang sama. Jalan di thread latar, hasilnya dikirim
-        ke callback sebagai list {"title": ..., "link": ...} (maks 20).
-        Kalau Mix tidak ada / gagal, callback dipanggil dengan list kosong.
-        Jumlah hasilnya memang acak (kadang 15, kadang 10, kadang 7, kadang
-        1) — tergantung lagu apa saja yang dikembalikan YouTube untuk
-        video itu."""
+        """Ambil rekomendasi lagu mirip untuk autoplay — cara autoplay
+        Rocky/MediaStreamer: daftar lagu terus diisi lagu baru supaya
+        musik tidak pernah habis dan tidak mengulang lagu yang sama.
+        Jalan di thread latar, hasilnya dikirim ke callback sebagai
+        list {"title": ..., "link": ...} (maks 15).
+        CARA BARU (riset internet 1 Des 2026): pakai library ytmusicapi
+        (YouTube Music radio: get_watch_playlist(videoId, radio=True))
+        buat MILIH lagu berikutnya satu per satu, lalu tiap calon
+        Divalidasi dulu — harus ada artisnya, durasi 60-600 detik,
+        belum pernah diputar, dan artisnya dirotasi supaya ganti-ganti.
+        Baru lagu yang lolos yang masuk daftar. Jangan pernah putar
+        playlist Mix langsung: Mix YouTube biasa (RD) pool-nya semua
+        video YouTube (bisa kecampur vlog/tutorial/video polisi), dan
+        Mix YouTube Musik (RDAMVM) pun tidak ada jaminan 100% lagu.
+        Kalau ytmusicapi gagal / tidak ada lagu yang lolos, jatuh ke
+        cara lama (Mix yt-dlp RDAMVM lalu RD) supaya autoplay tetap
+        dapat lagu baru. Jumlah hasilnya memang acak — tergantung lagu
+        apa saja yang dikembalikan YouTube untuk video itu."""
         def fetch_thread():
             results = []
             try:
-                # Mix YouTube MUSIK dulu (RDAMVM) supaya rekomendasinya
-                # cuma lagu — Mix YouTube biasa (RD) bisa kecampur video
-                # bukan-musik (vlog, video reaksi, dll.) yang ikut
-                # diputar autoplay dan bikin Emon bingung. Kalau Mix
-                # YouTube Musik kosong/gagal, jatuh ke Mix biasa (RD)
-                # supaya autoplay tetap dapat lagu baru.
-                mix_url = f"https://music.youtube.com/watch?v={video_id}&list=RDAMVM{video_id}"
-                info = self.recommend_ydl.extract_info(mix_url, download=False)
-                entries = info.get("entries") or []
-                if not entries:
-                    print(f"[autoplay] Mix YouTube Musik kosong; fallback ke Mix biasa")
-                    mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
-                    info = self.recommend_ydl.extract_info(mix_url, download=False)
-                    entries = info.get("entries") or []
-                for entry in entries:
-                    if not entry:
-                        continue
-                    if entry.get("_type") in ("channel", "playlist"):
-                        continue
-                    entry_id = entry.get("id", "")
-                    link = (entry.get("webpage_url") or entry.get("url") or
-                            (f"https://www.youtube.com/watch?v={entry_id}" if entry_id else ""))
-                    if not link or "watch?v=" not in link:
-                        continue
-                    title = entry.get("title") or ""
-                    if title:
-                        results.append({"title": title, "link": link})
-                    if len(results) >= 20:
-                        break
-            except Exception as e:
-                print(f"Error fetching recommendations: {e}")
+                results = self._fetch_radio_ytmusic(video_id)
+            except Exception as ytm_err:
+                print(f"[autoplay] ytmusicapi gagal ({ytm_err}); fallback ke Mix yt-dlp")
+                results = []
+            if not results:
+                results = self._fetch_mix_ytdlp(video_id)
             if callback:
                 callback(results)
 
         threading.Thread(target=fetch_thread, daemon=True).start()
+
+    def _fetch_radio_ytmusic(self, video_id):
+        """Radio YouTube Musik via ytmusicapi: ambil daftar lagu mirip
+        untuk satu lagu, validasi tiap calon, kembalikan maks 15 lagu
+        yang lolos (artis dirotasi supaya ganti-ganti). List kosong
+        kalau ytmusicapi tidak terpasang / gagal / tidak ada yang lolos."""
+        try:
+            from ytmusicapi import YTMusic
+        except ImportError:
+            print("[autoplay] ytmusicapi tidak terpasang; fallback ke Mix yt-dlp")
+            return []
+        try:
+            ytm = YTMusic()
+            data = ytm.get_watch_playlist(videoId=video_id, limit=25, radio=True)
+        except Exception as e:
+            print(f"[autoplay] get_watch_playlist gagal ({e})")
+            return []
+        tracks = (data or {}).get("tracks") or []
+        # Validasi tiap calon lagu.
+        validated = []
+        seen_ids = set()
+        for track in tracks:
+            if not isinstance(track, dict):
+                continue
+            vid = track.get("videoId") or ""
+            if not vid:
+                continue
+            if vid in self._played_video_ids or vid in seen_ids:
+                continue
+            seen_ids.add(vid)
+            title = (track.get("title") or "").strip()
+            if not title:
+                continue
+            artists = track.get("artists") or []
+            artist_names = [ (a or {}).get("name", "") for a in artists if isinstance(a, dict) ]
+            artist_names = [ n for n in artist_names if n ]
+            # Harus ada artisnya — video bukan-musik (vlog/tutorial)
+            # tidak punya metadata artis di YouTube Musik.
+            if not artist_names:
+                continue
+            # Durasi wajar 60-600 detik: tolak Shorts/klip (<60 dtk)
+            # dan DJ set/podcast/ceramah (>600 dtk).
+            dur = track.get("duration_seconds")
+            if dur is None:
+                dur_str = track.get("duration") or ""
+                try:
+                    parts = [int(p) for p in str(dur_str).split(":")]
+                    dur = 0
+                    for p in parts:
+                        dur = dur * 60 + p
+                except (ValueError, TypeError):
+                    dur = None
+            if dur is None or dur < 60 or dur > 600:
+                continue
+            link = f"https://music.youtube.com/watch?v={vid}"
+            validated.append({
+                "title": title,
+                "link": link,
+                "videoId": vid,
+                "artist": artist_names[0],
+            })
+        if not validated:
+            return []
+        # Rotasi artis: susun supaya lagu berturut-turut dari artis
+        # yang berbeda (ambil satu dari tiap artis bergiliran) — ini
+        # yang bikin autoplay ganti-ganti artis kayak MediaStreamer.
+        by_artist = {}
+        order = []
+        for song in validated:
+            key = (song["artist"] or "").lower()
+            if key not in by_artist:
+                by_artist[key] = []
+                order.append(key)
+            by_artist[key].append(song)
+        rotated = []
+        idx = 0
+        while len(rotated) < 15:
+            added_this_round = False
+            for key in order:
+                songs = by_artist[key]
+                if idx < len(songs):
+                    rotated.append(songs[idx])
+                    added_this_round = True
+                    if len(rotated) >= 15:
+                        break
+            if not added_this_round:
+                break
+            idx += 1
+        print(f"[autoplay] radio YouTube Musik: {len(rotated)} lagu lolos validasi (dari {len(tracks)} calon)")
+        return [{"title": s["title"], "link": s["link"]} for s in rotated]
+
+    def _fetch_mix_ytdlp(self, video_id):
+        """Cara lama: ambil Mix lewat yt-dlp (RDAMVM dulu, lalu RD).
+        Dipakai kalau ytmusicapi gagal / tidak ada lagu yang lolos."""
+        results = []
+        try:
+            # Mix YouTube MUSIK dulu (RDAMVM) supaya rekomendasinya
+            # cuma lagu — Mix YouTube biasa (RD) bisa kecampur video
+            # bukan-musik (vlog, video reaksi, dll.) yang ikut
+            # diputar autoplay dan bikin Emon bingung. Kalau Mix
+            # YouTube Musik kosong/gagal, jatuh ke Mix biasa (RD)
+            # supaya autoplay tetap dapat lagu baru.
+            mix_url = f"https://music.youtube.com/watch?v={video_id}&list=RDAMVM{video_id}"
+            info = self.recommend_ydl.extract_info(mix_url, download=False)
+            entries = info.get("entries") or []
+            if not entries:
+                print(f"[autoplay] Mix YouTube Musik kosong; fallback ke Mix biasa")
+                mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+                info = self.recommend_ydl.extract_info(mix_url, download=False)
+                entries = info.get("entries") or []
+            for entry in entries:
+                if not entry:
+                    continue
+                if entry.get("_type") in ("channel", "playlist"):
+                    continue
+                entry_id = entry.get("id", "")
+                link = (entry.get("webpage_url") or entry.get("url") or
+                        (f"https://www.youtube.com/watch?v={entry_id}" if entry_id else ""))
+                if not link or "watch?v=" not in link:
+                    continue
+                title = entry.get("title") or ""
+                if title:
+                    results.append({"title": title, "link": link})
+                if len(results) >= 20:
+                    break
+        except Exception as e:
+            print(f"Error fetching recommendations: {e}")
+        return results
 
     def play_stream(self, link):
         """Plays the audio stream using yt_dlp."""
@@ -317,6 +434,15 @@ class Player(mpv.MPV):
                 print(f"[player] stream play gagal ({stream_err}); fallback: unduh dulu")
                 self._play_downloaded(link, info)
             self.current_link = link
+            # Catat videoId lagu yang diputar supaya rekomendasi autoplay
+            # tidak mengulang lagu yang sama.
+            try:
+                if "watch?v=" in link:
+                    _vid = link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
+                    if _vid and _vid not in self._played_video_ids:
+                        self._played_video_ids.append(_vid)
+            except (AttributeError, TypeError, IndexError):
+                pass
             print(f"[player] observe idle-active mulai")
             self.observe_property('idle-active', self._on_idle_active)
             print(f"[player] observe idle-active selesai")
