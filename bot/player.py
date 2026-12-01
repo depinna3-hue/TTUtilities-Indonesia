@@ -690,6 +690,49 @@ def _word_matches(qw, words):
             return True
     return False
 
+def _phrase_bonus(q_words, target_words):
+    """Apakah >= 2 kata query berurutan cocok dengan kata-kata
+    berurutan di target (judul atau artis)? Cocok memakai
+    _word_matches (sama persis atau terkandung) — 'jadi' cocok
+    dengan 'menjadi', 'caca' dengan 'cacaa'. (Catatan: 'gisela'
+    TIDAK cocok dengan 'gisella' — huruf l ganda memutus substring;
+    itu batasan _word_matches yang sudah ada.)
+    Dipakai bonus frasa di ranking: kata tunggal bisa kebetulan
+    (artis lain bernama 'Caca', judul yang mirip), tapi frasa 2+
+    kata yang sama persis itu sinyal kuat bahwa hasil itu versi
+    yang diminta ('clarissa caca' di artis, 'cinta berubah jadi
+    benci' di judul)."""
+    if not q_words or len(q_words) < 2:
+        return False
+    if not target_words or len(target_words) < 2:
+        return False
+    for qi in range(len(q_words) - 1):
+        for ti in range(len(target_words) - 1):
+            run = 0
+            while (qi + run < len(q_words)
+                   and ti + run < len(target_words)
+                   and _word_matches(q_words[qi + run],
+                                     [target_words[ti + run]])):
+                run += 1
+            if run >= 2:
+                return True
+    return False
+
+
+def _artist_match_count(q_words, title, channel=""):
+    """Berapa kata query yang cocok dengan nama artis hasil ini
+    (dari channel dan dari judul)? Dipakai dedup pencarian: saat
+    lagu yang sama muncul dari banyak pengunggah, versi yang
+    bertahan harus yang artisnya paling cocok dengan query —
+    bukan cuma yang pertama dari YouTube (ranking tidak pernah
+    melihat versi artis yang diminta kalau sudah dibuang dedup
+    sebelum ranking)."""
+    artist_words = set(_artist_from_channel(channel or "").split())
+    artist_words.update(_artist_from_title(title, channel or "").split())
+    return sum(1 for qw in (q_words or [])
+               if _word_matches(qw, artist_words))
+
+
 def _search_rank_score(query, q_words, title, channel=""):
     """Skor kecocokan satu hasil pencarian dengan query (lihat rumus
     di atas). Kembalikan (skor, alasan-singkat)."""
@@ -717,6 +760,22 @@ def _search_rank_score(query, q_words, title, channel=""):
             and not _BAD_TITLE_WORDS.search(title or "")):
         score += 20
         why.append("judul-persis")
+    # Bonus frasa: >= 2 kata query berurutan yang cocok dengan frasa
+    # berurutan di artis atau judul (mis. "clarissa caca" di artis,
+    # "cinta berubah jadi benci" di judul). Kata tunggal bisa
+    # kebetulan (artis lain bernama "Caca"), tapi frasa itu sinyal
+    # kuat bahwa ini versi yang diminta. Bobot +15: cukup buat
+    # mengalahkan versi judul-sama-artis-beda, tapi tidak cukup buat
+    # mengalahkan judul yang jauh lebih cocok — kecocokan judul
+    # tetap syarat utama. Dicek di artis DAN judul: "iis dahlia"
+    # bisa muncul di field artis ("Surat Undangan") maupun di judul
+    # ("PAYUNG HITAM - IIS DAHLIA"), dan keduanya sama-sama bukti
+    # artis yang diminta.
+    artist_list = _artist_from_channel(channel or "").split()
+    if _phrase_bonus(q_words, title_words) or \
+            _phrase_bonus(q_words, artist_list):
+        score += 15
+        why.append("frasa-cocok")
     if _is_official(title) or (channel or "").strip().lower().endswith("- topic"):
         score += 6
         why.append("official")
@@ -2132,7 +2191,13 @@ class Player(mpv.MPV):
         """Searches YouTube in a separate thread (via yt-dlp ytsearch)."""
         def search_thread():
             results = []
-            seen_titles = set()
+            # Judul dedup (tanpa nama channel) yang sudah masuk results,
+            # PARALEL dengan results (indeks sama) — dipakai buat cari
+            # entri yang sama saat dedup mau mengganti versinya dengan
+            # versi yang artisnya lebih cocok dengan query.
+            seen_titles = []
+            # Kata-kata query buat perbandingan artis di dedup.
+            q_words = _query_words(query)
             # Hasil yang ditolak filter lagu (bukan-musik) — dipakai
             # sebagai cadangan kalau SEMUA hasil ditolak, supaya
             # pengguna tetap dapat sesuatu (cara Alpha: kalau tidak ada
@@ -2195,9 +2260,38 @@ class Player(mpv.MPV):
                             # pengisi & isi kurung); lagu dianggap sama kalau
                             # judul intinya sama atau saling terkandung.
                             key = _song_key(title)
-                            if key and any(_same_song(title, prev) for prev in seen_titles):
-                                continue
-                            seen_titles.add(title)
+                            # Dedup dengan judul tanpa nama channel (lagu
+                            # beda dari artis yang sama tidak boleh runtuh
+                            # jadi satu — "Begadang - Rhoma Irama" vs
+                            # "Cinta - Rhoma Irama" itu dua lagu, bukan
+                            # satu).
+                            dedup_title = _strip_channel_from_title(title, channel)
+                            if key:
+                                match_idx = None
+                                for i, prev in enumerate(seen_titles):
+                                    if _same_song(dedup_title, prev):
+                                        match_idx = i
+                                        break
+                                if match_idx is not None:
+                                    # Lagu yang sama sudah ada — tapi versi
+                                    # yang bertahan harus yang artisnya
+                                    # paling cocok dengan query. Tanpa ini,
+                                    # yang bertahan cuma yang pertama dari
+                                    # YouTube, dan ranking tidak pernah
+                                    # melihat versi artis yang diminta
+                                    # (mis. Clarissa Caca) karena sudah
+                                    # dibuang dedup sebelum ranking.
+                                    kept = results[match_idx]
+                                    if _artist_match_count(q_words, title, channel) > \
+                                            _artist_match_count(
+                                                q_words, kept.get("title", ""),
+                                                kept.get("channel", "")):
+                                        results[match_idx] = {
+                                            "title": title, "link": link,
+                                            "channel": channel}
+                                        seen_titles[match_idx] = dedup_title
+                                    continue
+                            seen_titles.append(dedup_title)
                             results.append({"title": title, "link": link, "channel": channel})
                 # TIER 1 — lagu beneran dari YouTube Music (cara Parekoy
                 # Topic-only + MediaStreamer "songs shelf"): ytmusicapi
