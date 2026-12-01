@@ -1561,17 +1561,12 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
         self.autoplay = not self.autoplay
-        # Konfirmasi ke tempat perintahnya datang: PM → PM, channel → channel.
-        if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
-            if self.autoplay:
-                self.privateMessage(textmessage.nFromUserID, "Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
-            else:
-                self.privateMessage(textmessage.nFromUserID, "Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
+        # Konfirmasi autoplay SELALU ke PM pengirim (Emon: "cukup dikirim
+        # di pribadi"), tidak pernah ke channel — supaya channel tetap bersih.
+        if self.autoplay:
+            self.privateMessage(textmessage.nFromUserID, "Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
         else:
-            if self.autoplay:
-                self.send_message("Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
-            else:
-                self.send_message("Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
+            self.privateMessage(textmessage.nFromUserID, "Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
 
     def handle_music_announce(self, textmessage: TextMessage):
         """Nyalakan/matikan pengumuman musik di channel (/umumkan).
@@ -1581,17 +1576,12 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
         self.music_announce = not self.music_announce
-        # Konfirmasi ke tempat perintahnya datang: PM → PM, channel → channel.
-        if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
-            if self.music_announce:
-                self.privateMessage(textmessage.nFromUserID, "Pengumuman musik NYALA 🎵 Bot bakal kasih tahu di channel tiap kali ada lagu yang diputar.")
-            else:
-                self.privateMessage(textmessage.nFromUserID, "Pengumuman musik MATI. Musik tetap bunyi, tapi tanpa tulisan di channel.")
+        # Konfirmasi /umumkan SELALU ke PM pengirim (sama kayak autoplay),
+        # tidak pernah ke channel — supaya channel tetap bersih.
+        if self.music_announce:
+            self.privateMessage(textmessage.nFromUserID, "Pengumuman musik NYALA 🎵 Bot bakal kasih tahu di channel tiap kali ada lagu yang diputar.")
         else:
-            if self.music_announce:
-                self.send_message("Pengumuman musik NYALA 🎵 Bot bakal kasih tahu di channel tiap kali ada lagu yang diputar.")
-            else:
-                self.send_message("Pengumuman musik MATI. Musik tetap bunyi, tapi tanpa tulisan di channel.")
+            self.privateMessage(textmessage.nFromUserID, "Pengumuman musik MATI. Musik tetap bunyi, tapi tanpa tulisan di channel.")
 
     def _play_next_autoplay(self):
         """Putar lagu berikutnya dari hasil pencarian (dipakai autoplay).
