@@ -107,6 +107,10 @@ class TTUtilities(TeamTalk):
         # selesai bot otomatis muter lagu berikutnya dari hasil pencarian,
         # jadi musiknya jalan terus dan lagunya ganti-ganti.
         self.autoplay = False
+        # Pengumuman musik di channel: bawaan MATI (Emon, 1 Des 2026).
+        # Kalau nyala, bot kirim "meminta memutar" dll ke channel saat musik
+        # diputar; kalau mati, musik tetap bunyi tapi tanpa tulisan di channel.
+        self.music_announce = False
         # Filter kata kasar: hitung pelanggaran per pengguna (user_id -> jumlah).
         # Peringatan 1 dan 2, tendang pada pelanggaran ke-3.
         self.badword_warnings = {}
@@ -776,6 +780,8 @@ class TTUtilities(TeamTalk):
             self.handle_previous_track(textmessage)
         elif textmessage.szMessage==ttstr("/ap"):
             self.handle_autoplay(textmessage)
+        elif textmessage.szMessage==ttstr("/umumkan"):
+            self.handle_music_announce(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
             self.handle_seek_forward(textmessage)
         elif textmessage.szMessage.startswith(ttstr("-")):
@@ -1275,7 +1281,8 @@ class TTUtilities(TeamTalk):
             self.player.current_link=link
             self.enableVoiceTransmission(True)
             self.player.play_stream(link)
-            self.send_message(f"{ttstr(user.szNickname)} meminta memutar dari tautan")
+            if self.music_announce:
+                self.send_message(f"{ttstr(user.szNickname)} meminta memutar dari tautan")
             self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
         except ValueError:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
@@ -1303,7 +1310,8 @@ class TTUtilities(TeamTalk):
                     self.player.current_link=first_video_link
                     self.enableVoiceTransmission(True)
                     self.player.play_stream(first_video_link)
-                    self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
+                    if self.music_announce:
+                        self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
                 else:
                     self.send_message(f"Tidak ada hasil untuk '{query}'.")
@@ -1380,7 +1388,8 @@ class TTUtilities(TeamTalk):
             self.player.search_results = {}
             self.player.current_search_index = 0
             self.enableVoiceTransmission(False)
-            self.send_message(f"{ttstr(user.szNickname)} stopped the playback")
+            if self.music_announce:
+                self.send_message(f"{ttstr(user.szNickname)} stopped the playback")
             if self.bot_config['status_message'] is not None:
                 self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
             else:
@@ -1402,7 +1411,8 @@ class TTUtilities(TeamTalk):
                     self.privateMessage(textmessage.nFromUserID, f"Volume maksimal yang diizinkan adalah {self.playback_config['max_volume']}")
                 else:
                     self.player.volume=volume
-                    self.send_message(f"{ttstr(user.szNickname)} has changed the volume to {int(self.player.volume)}")
+                    if self.music_announce:
+                        self.send_message(f"{ttstr(user.szNickname)} has changed the volume to {int(self.player.volume)}")
             else:
                 self.privateMessage(textmessage.nFromUserID, "Ini sudah volume yang diatur")
         except (ValueError, IndexError):
@@ -1455,7 +1465,8 @@ class TTUtilities(TeamTalk):
         elif self.player.is_playing==True and self.player.pause == False:
             self.player.pause_stream()
             self.enableVoiceTransmission(False)
-            self.send_message(f"{ttstr(user.szNickname)} paused the playback")
+            if self.music_announce:
+                self.send_message(f"{ttstr(user.szNickname)} paused the playback")
             self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Paused: {title}"))
         elif self.player.pause == True:
             self.enableVoiceTransmission(True)
@@ -1483,6 +1494,19 @@ class TTUtilities(TeamTalk):
         else:
             self.send_message("Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
 
+    def handle_music_announce(self, textmessage: TextMessage):
+        """Nyalakan/matikan pengumuman musik di channel (/umumkan).
+        Bawaan mati: musik tetap bunyi, tapi tanpa tulisan di channel."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        self.music_announce = not self.music_announce
+        if self.music_announce:
+            self.send_message("Pengumuman musik NYALA 🎵 Bot bakal kasih tahu di channel tiap kali ada lagu yang diputar.")
+        else:
+            self.send_message("Pengumuman musik MATI. Musik tetap bunyi, tapi tanpa tulisan di channel.")
+
     def _play_next_autoplay(self):
         """Putar lagu berikutnya dari hasil pencarian (dipakai autoplay).
         Kalau sudah di ujung daftar, balik lagi ke lagu pertama supaya
@@ -1500,7 +1524,8 @@ class TTUtilities(TeamTalk):
         self.player.stop()
         self.enableVoiceTransmission(True)
         self.player.play_stream(next_link)
-        self.send_message(f"Autoplay memutar: {next_title} 🎵")
+        if self.music_announce:
+            self.send_message(f"Autoplay memutar: {next_title} 🎵")
         self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} 🎵"))
         self.loading_new_track = False
 
