@@ -1887,6 +1887,25 @@ _COOKIES_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cookies.txt")
 _YDL_COOKIES = {"cookiefile": _COOKIES_PATH} if os.path.exists(_COOKIES_PATH) else {}
 
+# Klien player YouTube yang dipakai buat ekstraksi stream/unduhan
+# (perbaikan lambat, 1 Des 2026 — Emon: "lambat saat memutar lagu").
+# AKAR: Nadia memakai cookies → yt-dlp menganggap "authenticated" →
+# klien bawaan = ('tv_samsung', 'web_embedded', 'web') + 'web_music'
+# (URL musik) = 4 klien; _extract_player_responses mengambil player
+# response dari SEMUA klien (tidak berhenti di yang pertama berhasil),
+# masing-masing 1-2 permintaan HTTP (client config + player API JSON)
+# + kemungkinan PO token (Deno/JS) — total ~9 permintaan berurutan
+# ≈ 16 detik (terbukti dari log Railway 1 Des 23:29-23:30 WIB).
+# DIPIN ke 2 klien: 'web_music' (klien asli link music.youtube.com,
+# mengembalikan audio m4a itag 140) + 'web' (fallback kalau web_music
+# gagal untuk suatu video). Perkiraan: ~4-5 permintaan, ~5-7 detik.
+# 'tv_samsung' + 'web_embedded' dibuang — tidak memberi format audio
+# yang tidak ada di 2 klien itu. Dipakai _ydl_opts (stream + warm),
+# download_ydl (fallback unduh), _prefetch_ydl (prefetch).
+_YDL_PLAYER_EXTRACTOR_ARGS = {
+    'youtube': {'player_client': ['web_music', 'web']},
+}
+
 class Player(mpv.MPV):
     config_handler = ConfigHandler()
     def __init__(self, *args, **kwargs):
@@ -1929,13 +1948,18 @@ class Player(mpv.MPV):
         # saat bot start — dari log Railway bisa diverifikasi bahwa
         # gain benar-benar aktif di mpv, bukan cuma diset.
         self._apply_audio_chain()
-        # Perbaikan kecepatan (fix 5): mpv buffering kecil supaya cepat
-        # bunyi — cache 2 detik (bawaan 10) + readahead 1 detik. Hanya
-        # memengaruhi buffering, BUKAN rantai suara (loudnorm + volume
-        # di atas tidak berubah). Buat file lokal (prefetch) mpv memang
-        # langsung bunyi; buat stream, jeda buffering ikut mengecil.
-        self.cache_secs = 2
-        self.demuxer_readahead_secs = 1
+        # Buffer mpv (perbaikan tersendat, 1 Des 2026 — Emon: lagu
+        # "tersendat-sendat untuk di awal sedikit"). cache 8 detik +
+        # readahead 4 detik (dulu 2 + 1 dari fix kecepatan aaf2d16;
+        # bawaan mpv cache 10). Buffer 2 detik terlalu dangkal: goyangan
+        # jaringan/CPU sedikit saja di awal langsung mengurasnya dan
+        # mpv tersendat. 8 detik memberi 4x ruang; mulai bunyi hampir
+        # tidak bertambah (mpv bunyi begitu ada data, cache terisi di
+        # latar) — dan penghematan ekstraksi (~10 detik, pin klien)
+        # jauh lebih besar. Hanya memengaruhi buffering, BUKAN rantai
+        # suara (loudnorm + volume di atas tidak berubah).
+        self.cache_secs = 8
+        self.demuxer_readahead_secs = 4
         self.current_link=None
         self._play_start_link = None  # link lagu yang mulai diputar
         # (dipakai _on_idle_active untuk membedakan "stream gagal"
@@ -2005,6 +2029,7 @@ class Player(mpv.MPV):
             'noplaylist': True,
             'extract-audio': True,
             'audio-format': 'm4a',
+            'extractor_args': _YDL_PLAYER_EXTRACTOR_ARGS,
             **_YDL_COOKIES,
         }
         # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
@@ -2024,6 +2049,7 @@ class Player(mpv.MPV):
             'noplaylist': True,
             'quiet': True,
             'outtmpl': '/tmp/ttutils-audio-%(id)s.%(ext)s',
+            'extractor_args': _YDL_PLAYER_EXTRACTOR_ARGS,
             **_YDL_COOKIES,
         })
         # Ekstraktor rekomendasi (Mix YouTube): tanpa noplaylist supaya
@@ -2071,6 +2097,7 @@ class Player(mpv.MPV):
             'noplaylist': True,
             'quiet': True,
             'outtmpl': _PREFETCH_CACHE_DIR + '/%(id)s.%(ext)s',
+            'extractor_args': _YDL_PLAYER_EXTRACTOR_ARGS,
             **_YDL_COOKIES,
         })
         # Lightweight client used only for searching (flat extraction: no

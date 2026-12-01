@@ -45,6 +45,18 @@ def load_blacklist(filename):
 if not os.path.exists("files"):
     os.makedirs("files")
 
+# Jeda sebelum prefetch dimulai (perbaikan tersendat, 1 Des 2026 —
+# Emon: lagu "tersendat-sendat untuk di awal sedikit"). Prefetch
+# (ekstraksi yt-dlp + kemungkinan Deno/EJS buat PO token) tadinya
+# jalan tepat bersamaan dengan awal lagu — beban CPU + jaringan
+# bersamaan dengan stream yang baru mulai (buffer mpv masih dangkal)
+# → tersendat. Jeda 10 detik memberi waktu stream stabil (buffer
+# terisi, loudnorm settle) sebelum prefetch mulai. Timer menghitung
+# ulang daftar upcoming saat berbunyi (bukan memakai daftar basi),
+# dan N yang ditekan cepat membatalkan timer lama lalu menjadwalkan
+# ulang — jadi prefetch selalu untuk lagu berikutnya yang sekarang.
+_PREFETCH_START_DELAY_SECS = 10
+
 class TTUtilities(TeamTalk):
     config_handler = ConfigHandler()
     help_commands=HelpCommands()
@@ -2382,12 +2394,18 @@ class TTUtilities(TeamTalk):
         # antar lagu autoplay hilang (langsung bunyi dari file).
         self._prefetch_upcoming()
 
-    def _prefetch_upcoming(self, count=2):
+    def _prefetch_upcoming(self, count=2, _from_timer=False):
         """Prefetch (diam-diam) lagu-lagu berikutnya di antrean supaya
         pas gilirannya tiba langsung bunyi dari file lokal (fix 2).
         Ambil 2 lagu BERIKUTNYA yang lagunya beda dari lagu sekarang
         (aturan yang sama kayak tombol N) — muter keliling daftar kalau
-        perlu. Tanpa pesan, tanpa mengubah antrean."""
+        perlu. Tanpa pesan, tanpa mengubah antrean.
+        Jeda (perbaikan tersendat, 1 Des 2026): panggilan pertama
+        TIDAK langsung prefetch — dijadwalkan lewat Timer
+        _PREFETCH_START_DELAY_SECS detik; saat timer berbunyi, daftar
+        upcoming DIHITUNG ULANG dari antrean sekarang (bukan daftar
+        basi), lalu prefetch jalan. _from_timer=True = panggilan dari
+        timer, langsung prefetch tanpa jadwal ulang."""
         try:
             results = self.player.search_results or []
             if not results:
@@ -2414,6 +2432,25 @@ class TTUtilities(TeamTalk):
                     upcoming.append(item)
                 step += 1
             if upcoming:
+                if not _from_timer:
+                    # Jadwalkan prefetch sesudah jeda (lihat konstanta
+                    # di atas). Timer lama dibatalkan dulu — N yang
+                    # ditekan cepat selalu menjadwalkan ulang dengan
+                    # daftar terbaru, jadi prefetch tidak pernah basi.
+                    _old = getattr(self, "_prefetch_timer", None)
+                    if _old is not None:
+                        try:
+                            _old.cancel()
+                        except Exception:
+                            pass
+                    _t = threading.Timer(
+                        _PREFETCH_START_DELAY_SECS,
+                        lambda: self._prefetch_upcoming(
+                            count=count, _from_timer=True))
+                    _t.daemon = True
+                    self._prefetch_timer = _t
+                    _t.start()
+                    return
                 self.player.prefetch_tracks(upcoming)
         except (AttributeError, TypeError):
             return
