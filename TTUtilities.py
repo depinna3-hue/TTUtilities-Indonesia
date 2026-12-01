@@ -29,7 +29,7 @@ from bot.config_handler import ConfigHandler
 from bot.help import HelpCommands
 import string
 import yt_dlp
-from bot.player import Player, _song_key, _same_song, _EQ_PRESETS, fetch_lyrics, search_lyrics, split_lyrics_text, parse_lyrics_query, track_lyrics_query
+from bot.player import Player, _song_key, _same_song, _EQ_PRESETS, fetch_lyrics, search_lyrics, split_lyrics_text, parse_lyrics_query, track_lyrics_query, resolve_spotify_link, _RADIO_STATIONS, _radio_station_by_name
 from bot.account import Account
 
 def load_messages(filename):
@@ -102,6 +102,15 @@ class TTUtilities(TeamTalk):
         self.player = Player()
         self.account_creator=Account()
         self.player.end_callback = self.on_playback_end
+        # Watchdog lagu macet (batch 3): Player memanggil ini kalau
+        # time-pos diam >30 detik (lagu macet). _last_music_requester_id
+        # = yang terakhir memerintah lagu (penerima PM watchdog).
+        self.player.watchdog_callback = self._on_watchdog_stuck
+        self._last_music_requester_id = None
+        # Dihentikan watchdog (bukan pengguna): on_playback_end tidak
+        # boleh lanjut autoplay/ulang — flag sekali pakai ini yang
+        # membedakannya.
+        self._watchdog_stopping = False
         self.loading_new_track = False
         # Autoplay ala Nazipa/MediaStreamer: kalau nyala, begitu satu lagu
         # selesai bot otomatis muter lagu berikutnya dari hasil pencarian,
@@ -699,6 +708,9 @@ class TTUtilities(TeamTalk):
                 elif first_word == "cepat":
                     self.handle_speed(textmessage)
                     return
+                elif first_word == "radio":
+                    self.handle_radio(textmessage)
+                    return
                 elif first_word == "help":
                     self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
                 Oleh tim Blind Masters
@@ -900,6 +912,8 @@ class TTUtilities(TeamTalk):
             self.handle_eq(textmessage)
         elif textmessage.szMessage.startswith(ttstr("/cepat")):
             self.handle_speed(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/radio")):
+            self.handle_radio(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
             self.handle_seek_forward(textmessage)
         elif textmessage.szMessage.startswith(ttstr("-")):
@@ -1399,21 +1413,71 @@ class TTUtilities(TeamTalk):
             link = (link or "").strip()
             if not link:
                 raise ValueError("tautan kosong")
-            # Tautan playlist: putar playlist utuh (semua lagunya masuk
-            # antrean), bukan cuma lagu pertama.
-            if "list=" in link:
-                self._play_playlist(textmessage, link)
-                return
-            self.player.current_link=link
-            self.enableVoiceTransmission(True)
-            self.player.play_stream(link, by_user=True)
-            if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
-                self.privateMessage(textmessage.nFromUserID, f"Memutar dari tautan: {self.player._media_title}")
-            elif self.music_announce:
-                self.send_message(f"{ttstr(user.szNickname)} meminta memutar dari tautan")
-            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
+            # /u menimpa lagu yang sedang diputar (perilaku lama).
+            self._play_url(textmessage, link)
         except ValueError:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
+
+    def _play_url(self, textmessage: TextMessage, url, refuse_if_playing=False):
+        """Putar dari tautan (dipakai /p dan /u): playlist YouTube ->
+        _play_playlist; Spotify -> oEmbed lalu cari di YouTube;
+        SoundCloud / TikTok / YouTube / stream langsung -> putar
+        langsung lewat yt-dlp. refuse_if_playing=True buat /p (menolak
+        kalau sedang memutar, seperti /p biasa); /u tetap menimpa lagu
+        yang sedang diputar (perilaku lama)."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        url = (url or "").strip()
+        if not url:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
+            return
+        if refuse_if_playing and self.player.is_playing is True:
+            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
+            return
+        self._last_music_requester_id = textmessage.nFromUserID
+        # Tautan playlist: putar playlist utuh (semua lagunya masuk antrean).
+        if "list=" in url:
+            self._play_playlist(textmessage, url)
+            return
+        # Tautan Spotify: ambil judul+artis lewat oEmbed (gratis, tanpa
+        # kunci), lalu cari di YouTube — yt-dlp tidak bisa mengambil
+        # audio Spotify langsung.
+        if "open.spotify.com/" in url.lower():
+            self._play_spotify_link(textmessage, url)
+            return
+        # SoundCloud / TikTok / YouTube / stream langsung: yt-dlp yang
+        # mengekstrak (play_stream langsung ke tautannya).
+        self.player.current_link = url
+        self.enableVoiceTransmission(True)
+        self.player.play_stream(url, by_user=True)
+        if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+            self.privateMessage(textmessage.nFromUserID, f"Memutar dari tautan: {self.player._media_title}")
+        elif self.music_announce:
+            self.send_message(f"{ttstr(user.szNickname)} meminta memutar dari tautan")
+        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
+
+    def _play_spotify_link(self, textmessage: TextMessage, url):
+        """Tautan Spotify: ambil judul + artis lewat oEmbed (gratis,
+        tanpa kunci) di thread latar, lalu cari di YouTube dan putar.
+        Kalau oEmbed gagal / tidak ketemu di YouTube, balas ramah."""
+        user_id = textmessage.nFromUserID
+        self.privateMessage(user_id, "Mencari lagu Spotify-nya di YouTube, tunggu sebentar ya 🎵")
+
+        def _worker():
+            try:
+                artist, title = resolve_spotify_link(url)
+            except Exception as e:
+                print(f"[spotify] resolve gagal ({e})")
+                artist, title = None, None
+            if not title:
+                self.privateMessage(user_id, "Tautan Spotify-nya nggak bisa dibaca, coba tautan lain ya.")
+                return
+            query = f"{artist} {title}".strip() if artist else title
+            self._search_and_play(textmessage, query)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _play_playlist(self, textmessage: TextMessage, link):
         """Putar playlist YouTube utuh: semua lagunya masuk antrean
@@ -1424,6 +1488,7 @@ class TTUtilities(TeamTalk):
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
+        self._last_music_requester_id = textmessage.nFromUserID
         sender = ttstr(textmessage.szFromUsername)
         self.privateMessage(textmessage.nFromUserID, "Mengambil playlist, tunggu sebentar ya 🎵")
         # Antrean ini milik yang memerintah (per pengguna).
@@ -1473,6 +1538,7 @@ class TTUtilities(TeamTalk):
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
+        self._last_music_requester_id = textmessage.nFromUserID
         if self.player.is_playing is True:
             self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
             return
@@ -1591,6 +1657,13 @@ class TTUtilities(TeamTalk):
         track = getattr(self.player, "_current_track", None) or {}
         if not self.player.is_playing or not track.get("title"):
             self.privateMessage(textmessage.nFromUserID, "Tidak ada lagu yang sedang diputar.")
+            return
+        # Favorit cuma buat lagu YouTube (disimpan sebagai video_id):
+        # radio / SoundCloud / TikTok belum bisa ditandai (link-nya
+        # bukan tautan YouTube, jadi tidak bisa diputar balik).
+        link = self.player.current_link or ""
+        if "watch?v=" not in link:
+            self.privateMessage(textmessage.nFromUserID, "Lagu dari sumber lain (radio/SoundCloud/TikTok) belum bisa ditandai favorit, maaf ya.")
             return
         vid = track.get("id", "")
         title = track.get("title", "")
@@ -1814,6 +1887,49 @@ class TTUtilities(TeamTalk):
         else:
             self.privateMessage(textmessage.nFromUserID, f"Kecepatan: {speed:g}x 🎵 Lagunya jadi lebih {'cepat' if speed > 1.0 else 'lambat'} (nadanya ikut berubah ya).")
 
+    def handle_radio(self, textmessage: TextMessage):
+        """Radio (/radio): tanpa argumen tampilkan daftar stasiun;
+        /radio <nomor/nama> putar stasiun itu; /radio <url> putar
+        stream langsung; /radio stop berhenti (atau /s). Stasiun dari
+        _RADIO_STATIONS (URL stream langsung, sudah diverifikasi).
+        Radio = stream tak berujung: diputar dengan is_radio=True
+        (tanpa fallback unduh; kalau macet, watchdog berhenti, bukan
+        next). Konfirmasi ke PM pengirim."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        parts = ttstr(textmessage.szMessage).strip().split(" ", 1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if arg == "":
+            lines = ["Radio (pilih nomor atau nama):"]
+            for i, (name, _url) in enumerate(_RADIO_STATIONS, 1):
+                lines.append(f"{i}. {name}")
+            lines.append("Cara pakai: /radio <nomor/nama> atau /radio <url stream>")
+            for i in range(0, len(lines), 4):
+                self.privateMessage(textmessage.nFromUserID, "\n".join(lines[i:i + 4]))
+            return
+        if arg.lower() in ("stop", "berhenti", "mati", "off"):
+            self.handle_stop(textmessage)
+            return
+        station = _radio_station_by_name(arg)
+        if station:
+            name, url = station
+        elif arg.startswith("http"):
+            name, url = arg, arg
+        else:
+            self.privateMessage(textmessage.nFromUserID, "Stasiun radionya nggak ketemu, coba /radio buat lihat daftarnya.")
+            return
+        self._last_music_requester_id = textmessage.nFromUserID
+        self.player.current_link = url
+        self.enableVoiceTransmission(True)
+        self.player.play_stream(url, by_user=True, is_radio=True)
+        self.player._media_title = f"Radio {name}"
+        self.player._current_track = {"id": "", "title": f"Radio {name}",
+                                      "channel": "Radio", "artist": ""}
+        self.privateMessage(textmessage.nFromUserID, f"Memutar radio: {name} \U0001f4fb")
+        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar radio: {name}"))
+
     def handle_youtube_search(self, textmessage: TextMessage):
         user=self.getUser(textmessage.nFromUserID)
         if user.nChannelID is not self.getMyChannelID():
@@ -1833,66 +1949,102 @@ class TTUtilities(TeamTalk):
         if query.lower().startswith("favorit"):
             self._play_favorite(textmessage, query)
             return
-        # /p dengan tautan playlist: putar playlist utuh.
-        if query.startswith("http") and "list=" in query:
-            self._play_playlist(textmessage, query)
+        # /p dengan tautan (YouTube/SoundCloud/TikTok/Spotify/radio):
+        # arahkan ke jalur tautan, bukan pencarian YouTube.
+        if query.startswith("http"):
+            self._play_url(textmessage, query, refuse_if_playing=True)
             return
+        # /p sc:<kata>: cari di SoundCloud.
+        if query.lower().startswith("sc:"):
+            self._search_soundcloud_and_play(textmessage, query[3:].strip())
+            return
+        self._search_and_play(textmessage, query)
 
+    def _search_and_play(self, textmessage: TextMessage, query):
+        """Cari di YouTube lalu putar hasil pertama (jalur /p biasa;
+        dipakai juga buat tautan Spotify sesudah judulnya didapat
+        dari oEmbed)."""
         if self.player.is_playing is True:
             self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
             return
 
         try:
             self.privateMessage(textmessage.nFromUserID, "Mencari...")
+            self._last_music_requester_id = textmessage.nFromUserID
             # Daftar pencarian ini milik yang memerintah (per pengguna).
             self.player.set_search_user(ttstr(textmessage.szFromUsername))
-
-            def search_callback(results):
-                print(f"[search] callback mulai, hasil={len(results) if results else 0}")
-                if results:
-                    self.player.search_results = results
-                    self.player.current_search_index = 0
-                    self.player.save_search_user()
-                    first_video_link = self.player.search_results[self.player.current_search_index]['link']
-                    first_video_title = self.player.search_results[self.player.current_search_index]['title']
-                    self.player.current_link=first_video_link
-                    self.enableVoiceTransmission(True)
-                    print(f"[search] play_stream mulai: {first_video_title}")
-                    self.player.play_stream(first_video_link, by_user=True)
-                    print(f"[search] play_stream kembali, kirim Memutar ke PM")
-                    # Autoplay: begitu lagu pertama mulai, langsung ambil
-                    # rekomendasi lagu mirip di latar supaya habis lagu
-                    # ini langsung masuk lagu artis lain yang mirip
-                    # (Putri Gisella -> Andika Mahesa) — tidak perlu
-                    # menunggu daftar habis dulu.
-                    self._maybe_fetch_recommendations()
-                    # Prefetch: siapkan 2 lagu berikutnya di latar supaya
-                    # N / autoplay berikutnya langsung bunyi dari file.
-                    self._prefetch_upcoming()
-                    # Kalau perintah dari PM, konfirmasi ke PM (ala MediaStreamer);
-                    # kalau dari channel, umumkan ke channel hanya bila music_announce nyala.
-                    if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
-                        self.privateMessage(textmessage.nFromUserID, f"Memutar: {first_video_title} \U0001f3b5")
-                    elif self.music_announce:
-                        self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
-                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
-                    print(f"[search] callback selesai")
-                else:
-                    if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
-                        self.privateMessage(textmessage.nFromUserID, f"Tidak ada hasil untuk '{query}'.")
-                    else:
-                        self.send_message(f"Tidak ada hasil untuk '{query}'.")
-
-            self.player.search_youtube(query, callback=search_callback)
-
+            self.player.search_youtube(
+                query,
+                callback=lambda results: self._on_search_results(
+                    textmessage, query, results))
         except ValueError:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
+
+    def _search_soundcloud_and_play(self, textmessage: TextMessage, query):
+        """Cari di SoundCloud (/p sc:<kata>) lalu putar hasil pertama."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        if not (query or "").strip():
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /p sc:<kata kunci> buat cari di SoundCloud.")
+            return
+        if self.player.is_playing is True:
+            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
+            return
+        self.privateMessage(textmessage.nFromUserID, "Mencari di SoundCloud...")
+        self._last_music_requester_id = textmessage.nFromUserID
+        self.player.set_search_user(ttstr(textmessage.szFromUsername))
+        self.player.search_soundcloud(
+            query,
+            callback=lambda results: self._on_search_results(
+                textmessage, query, results))
+
+    def _on_search_results(self, textmessage: TextMessage, query, results):
+        """Callback hasil pencarian (YouTube / SoundCloud): putar hasil
+        pertama, lalu ambil rekomendasi + prefetch di latar."""
+        user = self.getUser(textmessage.nFromUserID)
+        print(f"[search] callback mulai, hasil={len(results) if results else 0}")
+        if results:
+            self.player.search_results = results
+            self.player.current_search_index = 0
+            self.player.save_search_user()
+            first_video_link = self.player.search_results[self.player.current_search_index]['link']
+            first_video_title = self.player.search_results[self.player.current_search_index]['title']
+            self.player.current_link=first_video_link
+            self.enableVoiceTransmission(True)
+            print(f"[search] play_stream mulai: {first_video_title}")
+            self.player.play_stream(first_video_link, by_user=True)
+            print(f"[search] play_stream kembali, kirim Memutar ke PM")
+            # Autoplay: begitu lagu pertama mulai, langsung ambil
+            # rekomendasi lagu mirip di latar supaya habis lagu
+            # ini langsung masuk lagu artis lain yang mirip
+            # (Putri Gisella -> Andika Mahesa) — tidak perlu
+            # menunggu daftar habis dulu.
+            self._maybe_fetch_recommendations()
+            # Prefetch: siapkan 2 lagu berikutnya di latar supaya
+            # N / autoplay berikutnya langsung bunyi dari file.
+            self._prefetch_upcoming()
+            # Kalau perintah dari PM, konfirmasi ke PM (ala MediaStreamer);
+            # kalau dari channel, umumkan ke channel hanya bila music_announce nyala.
+            if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                self.privateMessage(textmessage.nFromUserID, f"Memutar: {first_video_title} \U0001f3b5")
+            elif self.music_announce:
+                self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
+            print(f"[search] callback selesai")
+        else:
+            if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                self.privateMessage(textmessage.nFromUserID, f"Tidak ada hasil untuk '{query}'.")
+            else:
+                self.send_message(f"Tidak ada hasil untuk '{query}'.")
 
     def handle_next_track(self, textmessage: TextMessage):
         user=self.getUser(textmessage.nFromUserID)
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
+        self._last_music_requester_id = textmessage.nFromUserID
 
         def play_next_track():
             # N memakai daftar milik yang memerintah (per pengguna).
@@ -1956,6 +2108,7 @@ class TTUtilities(TeamTalk):
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
+        self._last_music_requester_id = textmessage.nFromUserID
 
         def play_previous_track():
             # B memakai daftar milik yang memerintah (per pengguna).
@@ -2369,9 +2522,119 @@ class TTUtilities(TeamTalk):
 
         self.player.fetch_recommendations(video_id, callback=_on_recommendations)
 
+    def _stop_playback_cleanup(self):
+        """Bersih-bersih saat pemutaran berakhir (dipakai ujung
+        on_playback_end + guard radio/watchdog): matikan transmisi
+        suara + kembalikan status bot."""
+        self.enableVoiceTransmission(False)
+        if self.bot_config['status_message'] is not None:
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
+        else:
+            self.doChangeStatus(self.bot_config['gender'], ttstr(""))
+
+    def _find_next_index(self):
+        """Indeks lagu BERIKUTNYA yang lagunya BEDA dari lagu sekarang
+        di antrean aktif (acak kalau mode acak nyala). None kalau tidak
+        ada lagu beda lagi (akhir daftar / daftar kosong / cuma satu
+        lagu). Dipakai watchdog (lagu macet) — beda dengan tombol N
+        yang tetap memutar lagu berikutnya walau lagunya sama."""
+        try:
+            results = self.player.search_results or []
+        except (AttributeError, TypeError):
+            return None
+        if not results:
+            return None
+        total = len(results)
+        try:
+            current_title = results[self.player.current_search_index].get("title", "")
+        except (IndexError, AttributeError, TypeError):
+            current_title = ""
+        if self.player.shuffle_mode == "on" and total > 1:
+            candidates = [idx for idx in range(total)
+                          if idx != self.player.current_search_index
+                          and not _same_song(results[idx].get("title", ""), current_title)]
+            if candidates:
+                return random.choice(candidates)
+        for step in range(1, total + 1):
+            idx = (self.player.current_search_index + step) % total
+            if not _same_song(results[idx].get("title", ""), current_title):
+                return idx
+        return None
+
+    def _on_watchdog_stuck(self):
+        """Watchdog: lagu macet (time-pos diam >30 detik). Radio macet
+        -> berhenti + PM; lagu biasa -> lewati ke lagu berikutnya + PM;
+        kalau daftar sudah habis -> berhenti + PM. Dipanggil dari
+        thread watchdog Player (bukan thread utama)."""
+        try:
+            user_id = getattr(self, "_last_music_requester_id", None)
+            if getattr(self.player, "_current_is_radio", False):
+                # Radio macet: berhenti. _watchdog_stopping membuat
+                # on_playback_end cuma bersih-bersih (tanpa PM ganda);
+                # PM macetnya dikirim di sini.
+                self._watchdog_stopping = True
+                self.player.stop()
+                if user_id:
+                    self.privateMessage(user_id, "Radionya macet, jadi gue berhentiin dulu ya \U0001f4fb")
+                print("[watchdog] radio macet — berhenti")
+                return
+            if user_id:
+                self.privateMessage(user_id, "Lagunya macet, gue lewatin ke lagu berikutnya ya \U0001f3b5")
+            self._watchdog_next()
+        except Exception as e:
+            print(f"[watchdog] _on_watchdog_stuck gagal ({e})")
+
+    def _watchdog_next(self):
+        """Lewati lagu yang macet ke lagu berikutnya (jalur watchdog).
+        Kalau tidak ada lagu beda lagi, berhenti + PM."""
+        user_id = getattr(self, "_last_music_requester_id", None)
+        target = self._find_next_index()
+        if target is None:
+            # Akhir daftar — berhenti (on_playback_end cuma
+            # bersih-bersih karena _watchdog_stopping).
+            self._watchdog_stopping = True
+            self.player.stop()
+            if user_id:
+                self.privateMessage(user_id, "Lagunya macet dan daftarnya sudah habis, jadi musiknya berhenti dulu ya.")
+            return
+        results = self.player.search_results
+        self.loading_new_track = True
+        self.player.current_search_index = target
+        self.player.save_search_user()
+        next_link = results[target]['link']
+        next_title = results[target]['title']
+        self.player.current_link = next_link
+        self.player.stop()
+        self.enableVoiceTransmission(True)
+        self.player.play_stream(next_link, by_user=True)
+        if user_id:
+            self.privateMessage(user_id, f"Memutar: {next_title} \U0001f3b5")
+        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} \U0001f3b5"))
+        self.loading_new_track = False
+        self._prefetch_upcoming()
+
     def on_playback_end(self):
         """Callback function to be called when playback ends."""
         if self.loading_new_track:
+            return
+
+        # Dihentikan watchdog (radio macet / daftar habis): PM sudah
+        # dikirim _on_watchdog_stuck; di sini cuma bersih-bersih,
+        # JANGAN lanjut autoplay/ulang. Flag sekali pakai.
+        if getattr(self, "_watchdog_stopping", False):
+            self._watchdog_stopping = False
+            self._stop_playback_cleanup()
+            return
+
+        # Radio berakhir sendiri (stream putus): berhenti + PM sekali.
+        # Kalau current_link None, itu pengguna yang stop sendiri
+        # (handle_stop) — jangan PM ganda, cuma bersih-bersih.
+        if getattr(self.player, "_current_is_radio", False):
+            self._stop_playback_cleanup()
+            if self.player.current_link is not None:
+                user_id = getattr(self, "_last_music_requester_id", None)
+                if user_id:
+                    self.privateMessage(user_id, "Radionya putus, coba stasiun lain atau /radio lagi ya 📻")
             return
 
         # Mode ulang satu: putar lagi lagu yang sedang diputar (paling
@@ -2397,11 +2660,7 @@ class TTUtilities(TeamTalk):
             if self._play_search_index(target):
                 return
 
-        self.enableVoiceTransmission(False)  
-        if self.bot_config['status_message'] is not None:
-            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
-        else:
-            self.doChangeStatus(self.bot_config['gender'], ttstr(""))
+        self._stop_playback_cleanup()
 
     def get_duration(self, textmessage: TextMessage):
         if self.player.is_playing is False:

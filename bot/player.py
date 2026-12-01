@@ -676,17 +676,72 @@ def _query_words(query):
     dibuang, akhiran milik dilepas) lalu buang kata < 3 huruf."""
     return [w for w in _song_key(query or "").split() if len(w) >= 3]
 
+def _lev_le1(a, b):
+    """Apakah a dan b 'hampir sama' (typo satu huruf)? Aturannya:
+    jarak edit (Levenshtein) <= 1, DENGAN pengaman: kalau panjangnya
+    sama, huruf awalnya harus sama minimal 3 huruf. Tanpa pengaman
+    ini, kata Indonesia yang beda arti tapi cuma beda 1 huruf ikut
+    cocok — 'kamu' vs 'tamu' (jarak 1) menaikkan skor 'Tamu Tak
+    Diundang' sampai seri dengan 'Surat Undangan' (kasus Iis Dahlia
+    yang sudah lulus). Yang diloloskan: huruf hilang/ganda ('gisela'
+    vs 'gisella' — panjang beda 1) dan salah ketik di tengah/ujung
+    ('giselka' vs 'gisella' — awalan sama 5 huruf). 'cinta' vs
+    'benci' jaraknya 4, tetap tidak cocok. Kedua kata sudah huruf
+    kecil (dari _song_key / _artist_from_*)."""
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        # Sama panjang: boleh beda di 1 posisi saja DAN awalan 3 huruf
+        # pertama harus sama (pengaman kata beda arti).
+        diff = 0
+        for x, y in zip(a, b):
+            if x != y:
+                diff += 1
+                if diff > 1:
+                    return False
+        if diff != 1:
+            return False
+        common = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            common += 1
+        return common >= 3
+    # Beda 1 huruf: yang panjang harus jadi yang pendek kalau 1 huruf
+    # dibuang (di mana pun posisinya, termasuk di ujung).
+    if la < lb:
+        a, b = b, a
+        la, lb = lb, la
+    i = j = 0
+    skipped = False
+    while i < la and j < lb:
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+        elif not skipped:
+            skipped = True
+            i += 1
+        else:
+            return False
+    return True
+
 def _word_matches(qw, words):
     """Apakah kata query qw cocok dengan salah satu kata di words?
     Cocok = sama persis, atau yang satu terkandung di yang lain
     (minimal 4 huruf di sisi yang terkandung) — 'sana' cocok dengan
-    'disana', 'cinta' dengan 'cintaku'."""
+    'disana', 'cinta' dengan 'cintaku' — atau jarak edit <= 1 untuk
+    kata >= 4 huruf (typo satu huruf: 'gisela' cocok 'gisella')."""
     for w in words:
         if qw == w:
             return True
         if len(qw) >= 4 and qw in w:
             return True
         if len(w) >= 4 and w in qw:
+            return True
+        if len(qw) >= 4 and len(w) >= 4 and _lev_le1(qw, w):
             return True
     return False
 
@@ -864,6 +919,9 @@ _PREFETCH_KEEP = 3                  # Simpan 3 file cache terbaru saja.
 _STREAM_URL_TTL = 6 * 3600          # URL stream hasil ekstrak berlaku 6 jam.
 _PLAYLIST_MAX = 50                  # Maks lagu dari satu playlist yang masuk antrean.
 _FAVORITES_MAX = 100                # Maks lagu favorit yang disimpan.
+_WATCHDOG_INTERVAL = 10             # Watchdog: cek time-pos tiap 10 detik.
+_WATCHDOG_STUCK_SECS = 30           # Watchdog: time-pos diam selama ini = macet.
+_WATCHDOG_MAX_SKIPS = 3             # Watchdog: skip beruntun maks sebelum berhenti skip.
 
 def _video_id_from_link(link):
     """Ambil video_id YouTube dari tautan watch/music (11 karakter).
@@ -875,6 +933,110 @@ def _video_id_from_link(link):
     except (AttributeError, IndexError):
         return ""
     return vid if _YT_ID_RE.match(vid) else ""
+
+# ---------------------------------------------------------------------------
+# Sumber musik lain (batch 3): SoundCloud / TikTok / Spotify / radio.
+# YouTube tetap sumber utama; sumber lain cuma tambahan — semuanya tanpa
+# kunci berbayar. Spotify TIDAK bisa diekstrak langsung (yt-dlp tidak
+# mengambil audio Spotify), jadi tautannya di-resolve lewat oEmbed
+# (gratis, tanpa kunci) jadi judul+artis lalu dicari di YouTube.
+# ---------------------------------------------------------------------------
+
+_AUDIO_EXT_RE = re.compile(
+    r"\.(mp3|aac|ogg|oga|flac|m4a|opus|wav|m3u8|pls)(\?|#|$)", re.I)
+
+def _is_direct_audio_link(link):
+    """Apakah tautan ini stream audio langsung (radio / file mp3),
+    bukan halaman video? Dipakai pengaman: stream langsung TIDAK BOLEH
+    diunduh fallback (stream radio itu tak berujung — mengunduhnya
+    memenuhi /tmp) dan tidak boleh dianggap lagu YouTube. Tautan
+    radio tanpa ekstensi (mis. radiojar) tidak ketahuan di sini —
+    itu ditandai lewat parameter is_radio di play_stream (/radio)."""
+    low = (link or "").lower()
+    if not low.startswith(("http://", "https://")):
+        return False
+    if any(d in low for d in ("youtube.com", "youtu.be",
+                              "soundcloud.com", "tiktok.com",
+                              "spotify.com")):
+        return False
+    return bool(_AUDIO_EXT_RE.search(low))
+
+def _link_kind(link):
+    """Jenis tautan buat routing pemutaran: 'spotify' | 'soundcloud' |
+    'tiktok' | 'youtube' | 'radio' (stream audio langsung) | 'lain'."""
+    low = (link or "").lower()
+    if "open.spotify.com/" in low:
+        return "spotify"
+    if "soundcloud.com/" in low:
+        return "soundcloud"
+    if "tiktok.com/" in low:
+        return "tiktok"
+    if ("youtube.com/" in low or "youtu.be/" in low
+            or "music.youtube.com/" in low):
+        return "youtube"
+    if _is_direct_audio_link(link):
+        return "radio"
+    return "lain"
+
+_SPOTIFY_OEMBED_URL = "https://open.spotify.com/oembed"
+
+def resolve_spotify_link(url, timeout=8):
+    """Tautan Spotify -> (artis, judul) lewat oEmbed (gratis, tanpa
+    kunci: GET open.spotify.com/oembed?url=...). Kembalikan
+    (artist, title) atau (None, None) kalau gagal / bukan track.
+    JANGAN pakai API Spotify (butuh client id/secret) atau spotdl
+    (butuh kredensial)."""
+    try:
+        r = requests.get(
+            _SPOTIFY_OEMBED_URL, params={"url": url}, timeout=timeout,
+            headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            print(f"[spotify] oEmbed HTTP {r.status_code} buat {url}")
+            return (None, None)
+        data = r.json()
+        title = (data.get("title") or "").strip()
+        artist = (data.get("author_name") or "").strip()
+        if not title:
+            return (None, None)
+        return (artist, title)
+    except Exception as e:
+        print(f"[spotify] oEmbed gagal ({e})")
+        return (None, None)
+
+# Stasiun radio Indonesia (stream audio langsung). URL diverifikasi
+# 2026-12-01 lewat Radio Browser (de1.api.radio-browser.info) +
+# curl Range: semuanya mengembalikan HTTP 200 + audio/* (mp3/aac).
+# Kalau satu stasiun mati di kemudian hari, /radio tetap jalan buat
+# stasiun lain (gagalnya ditangani ramah, bukan crash).
+_RADIO_STATIONS = [
+    ("I-Radio Jakarta", "http://stream.radiojar.com/4ywdgup3bnzuv"),
+    ("Prambors FM", "https://stream.rcs.revma.com/h77wwp48kxcwv"),
+    ("RRI Pro 2 Jakarta", "https://stream-node1.rri.co.id/streaming/25/9025/rrijakartapro2.mp3"),
+    ("Dangdut2", "https://stream.zeno.fm/vwhplynnpfjtv"),
+    ("Mettaswara Koplo", "https://mettaswara.com:8700//koplo"),
+    ("Suara Soneta", "https://a2.siar.us//listen//suarasoneta//radio.mp3"),
+    ("SB FM Tembang Kenangan", "https://stream.zeno.fm/d16n50mkzhhvv"),
+    ("Hard Rock FM", "https://n06.radiojar.com/7csmg90fuqruv"),
+]
+
+def _radio_station_by_name(name):
+    """Cari stasiun radio dari nomor (1-based) atau nama (sebagian,
+    tanpa peduli huruf besar-kecil). Kembalikan (nama, url) atau None."""
+    if name is None:
+        return None
+    arg = str(name).strip()
+    if not arg:
+        return None
+    if arg.isdigit():
+        idx = int(arg) - 1
+        if 0 <= idx < len(_RADIO_STATIONS):
+            return _RADIO_STATIONS[idx]
+        return None
+    low = arg.lower()
+    for station_name, url in _RADIO_STATIONS:
+        if low in station_name.lower():
+            return (station_name, url)
+    return None
 
 class _DiskHistory:
     """Riwayat lagu autoplay di file disk (per server — bot ini satu
@@ -1720,12 +1882,25 @@ class Player(mpv.MPV):
         self._autoplay_fails = 0    # gagal pick berturut-turut (maks 3 lalu diam)
         self._topic_cache = {}      # video_id -> True/False/None (gerbang Topic)
         self.end_callback = None
+        # Watchdog lagu macet (batch 3): thread latar mengecek time-pos
+        # mpv tiap 10 detik; kalau tidak maju >30 detik padahal sedang
+        # memutar, watchdog_callback dipanggil (TTUtilities yang skip +
+        # PM). _current_is_radio = lagu yang sedang diputar itu radio
+        # (/radio) — radio macet itu berhenti, bukan next.
+        self.watchdog_callback = None
+        self._current_is_radio = False
+        self._watchdog_last_pos = None
+        self._watchdog_last_pos_time = None
+        self._watchdog_fired = False
+        self._watchdog_consecutive_skips = 0
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog_loop, daemon=True)
+        self._watchdog_thread.start()
         self.set_output_device()
-        # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
-        # memulai alur device-code interaktif dan macet menunggu kode, jadi
-        # lagu tidak pernah diputar. Ekstraksi memakai cookies (kalau ada)
-        # supaya YouTube tidak memblokir dengan bot-check.
-        self.ydl = yt_dlp.YoutubeDL({
+        # Opsi yt-dlp buat ekstrak URL stream (dipakai self.ydl dan
+        # _warm_ydl — dua instance supaya thread warm tidak berebut
+        # satu instance dengan play_stream).
+        _ydl_opts = {
             # Utamakan format file langsung (http/https, mis. m4a itag 140)
             # supaya mpv menerima URL-nya; HLS (m3u8) jadi pilihan terakhir
             # karena mpv pernah menolak URL manifest YouTube.
@@ -1734,7 +1909,15 @@ class Player(mpv.MPV):
             'extract-audio': True,
             'audio-format': 'm4a',
             **_YDL_COOKIES,
-        })
+        }
+        # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
+        # memulai alur device-code interaktif dan macet menunggu kode, jadi
+        # lagu tidak pernah diputar. Ekstraksi memakai cookies (kalau ada)
+        # supaya YouTube tidak memblokir dengan bot-check.
+        self.ydl = yt_dlp.YoutubeDL(_ydl_opts)
+        # Ekstraktor warm (batch 3): cuma dipakai thread warm_stream_info
+        # (ekstrak lagu pertama di latar selagi pencarian berjalan).
+        self._warm_ydl = yt_dlp.YoutubeDL(_ydl_opts)
         # Downloader untuk fallback: kalau mpv menolak memutar URL stream
         # langsung (pernah terjadi: "Invalid value for mpv parameter" untuk
         # URL YouTube), unduh dulu audionya ke file lokal lalu putar file
@@ -1780,6 +1963,12 @@ class Player(mpv.MPV):
         self._prefetched = {}
         self._prefetch_lock = threading.Lock()
         self._prefetch_busy = False
+        # Dedup ekstrak antar-thread (batch 3): video_id -> Event yang
+        # ditandai selesai saat ekstraknya beres. Kalau dua thread mau
+        # ekstrak video yang sama (warm + play_stream), yang kedua
+        # menunggu hasil yang pertama, bukan ekstrak dua kali.
+        self._extract_lock = threading.Lock()
+        self._extract_in_flight = {}
         self._prefetch_ydl = yt_dlp.YoutubeDL({
             'format': 'bestaudio[ext=m4a]/bestaudio/best',
             'noplaylist': True,
@@ -2198,6 +2387,9 @@ class Player(mpv.MPV):
             seen_titles = []
             # Kata-kata query buat perbandingan artis di dedup.
             q_words = _query_words(query)
+            # Sudah warm lagu pertama? (batch 3: ekstrak URL stream lagu
+            # pertama di latar selagi sisa pencarian berjalan.)
+            warmed = False
             # Hasil yang ditolak filter lagu (bukan-musik) — dipakai
             # sebagai cadangan kalau SEMUA hasil ditolak, supaya
             # pengguna tetap dapat sesuatu (cara Alpha: kalau tidak ada
@@ -2331,6 +2523,10 @@ class Player(mpv.MPV):
                     if _entries:
                         print(f"[search] ytmusicapi songs: {len(_entries)} lagu")
                         _tambah_hasil(_entries)
+                        # Warm lagu pertama (batch 3): ekstrak URL-nya
+                        # di latar selagi Tier 2/3 + ranking berjalan.
+                        if not warmed and results:
+                            warmed = self.warm_stream_info(results[0]["link"])
                 except Exception as _ytm_err:
                     print(f"[search] ytmusicapi songs gagal ({_ytm_err}); lanjut yt-dlp")
                 # TIER 2 — yt-dlp YouTube Music (cara lama), cuma kalau
@@ -2349,6 +2545,8 @@ class Player(mpv.MPV):
                         info = None
                     if info and info.get("entries"):
                         _tambah_hasil(info.get("entries"))
+                        if not warmed and results:
+                            warmed = self.warm_stream_info(results[0]["link"])
                 # YouTube Music cuma mengembalikan sedikit hasil (kadang
                 # cuma 6) — lagu aslinya bisa tidak masuk daftar (mis.
                 # cari "luruh cintaku sonia" cuma dapat 6, yang pertama
@@ -2362,6 +2560,8 @@ class Player(mpv.MPV):
                         info2 = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
                         if info2 and info2.get("entries"):
                             _tambah_hasil(info2.get("entries"))
+                            if not warmed and results:
+                                warmed = self.warm_stream_info(results[0]["link"])
                     except Exception as yt_err:
                         print(f"[search] ytsearch tambahan gagal ({yt_err})")
             except Exception as e:
@@ -2385,6 +2585,46 @@ class Player(mpv.MPV):
                 callback(results)
 
         threading.Thread(target=search_thread).start()  # Run search in a new thread
+
+    def search_soundcloud(self, query, callback=None, limit=10):
+        """Cari di SoundCloud (scsearch) di thread latar. Hasilnya entri
+        {"title","link","channel"} seperti search_youtube (disaring
+        judul + dedup lagu sama + ranking), lalu callback(results).
+        Dipakai /p sc:<kata>. Tanpa Tier 1 YouTube Music — SoundCloud
+        tidak punya itu; scsearch yt-dlp sudah cukup."""
+        def search_thread():
+            results = []
+            seen_titles = []
+            try:
+                info = self.search_ydl.extract_info(
+                    f"scsearch{limit}:{query}", download=False)
+            except Exception as e:
+                print(f"[search] SoundCloud gagal ({e})")
+                info = None
+            for entry in ((info or {}).get("entries") or []):
+                if not entry:
+                    continue
+                title = (entry.get("title") or "").strip()
+                link = (entry.get("webpage_url") or entry.get("url") or "").strip()
+                channel = (entry.get("uploader") or entry.get("channel") or "")
+                if not title or not link:
+                    continue
+                if not _looks_like_song(title, entry.get("duration")):
+                    continue
+                # Dedup dengan judul tanpa nama channel (sama seperti
+                # jalur pencarian YouTube).
+                dedup_title = _strip_channel_from_title(title, channel)
+                if any(_same_song(dedup_title, prev) for prev in seen_titles):
+                    continue
+                seen_titles.append(dedup_title)
+                results.append({"title": title, "link": link,
+                                "channel": channel})
+            if results:
+                results = _rank_search_results(query, results)
+            if callback:
+                callback(results)
+
+        threading.Thread(target=search_thread, daemon=True).start()
 
     # -- autoplay gabungan: picker berskor (Alpha) + gerbang Topic (Parekoy) --
     def fetch_recommendations(self, video_id, callback=None):
@@ -2664,40 +2904,130 @@ class Player(mpv.MPV):
         return rows
 
     # -- perbaikan kecepatan: cache URL stream + prefetch --
+    def _cache_stream_info(self, vid, info):
+        """Simpan info stream ke cache (dipakai _extract_with_dedup dan
+        warm). URL berlaku 6 jam; entri kedaluwarsa dibuang."""
+        if not vid or not info or not info.get("url"):
+            return
+        now = time.time()
+        for key in [k for k, v in self._stream_url_cache.items()
+                    if v.get("expires", 0) <= now]:
+            del self._stream_url_cache[key]
+        self._stream_url_cache[vid] = {
+            "info": {"url": info["url"],
+                     "title": info.get("title", ""),
+                     "id": info.get("id", vid),
+                     "protocol": info.get("protocol", ""),
+                     "ext": info.get("ext", ""),
+                     # Durasi ikut disimpan (batch 2): crossfade
+                     # butuh durasi buat fade-out, dan tanpa ini
+                     # lagu yang URL-nya dari cache tidak punya
+                     # durasi sehingga fade-out-nya dilewati.
+                     "duration": info.get("duration"),
+                     "_type": "video"},
+            "expires": now + _STREAM_URL_TTL,
+        }
+
+    def _extract_with_dedup(self, link, vid, ydl):
+        """Ekstrak URL stream dengan dedup antar-thread: kalau video
+        yang sama sedang diekstrak thread lain (warm / play lain),
+        tunggu hasilnya (maks 2x30 detik) daripada ekstrak dua kali.
+        Kalau yang ditunggu macet, ambil alih dan ekstrak sendiri.
+        Kembalikan info yt-dlp."""
+        waits = 0
+        while True:
+            with self._extract_lock:
+                event = self._extract_in_flight.get(vid)
+                if event is None:
+                    event = threading.Event()
+                    self._extract_in_flight[vid] = event
+                    mine = True
+                else:
+                    mine = False
+            if not mine:
+                if waits >= 2:
+                    # Ekstrak yang ditunggu macet — ambil alih.
+                    with self._extract_lock:
+                        self._extract_in_flight.pop(vid, None)
+                    continue
+                waits += 1
+                event.wait(timeout=30)
+                hit = self._stream_url_cache.get(vid)
+                if hit and hit.get("expires", 0) > time.time():
+                    return dict(hit["info"])
+                continue
+            # Saya pengekstraknya.
+            try:
+                info = ydl.extract_info(link, download=False)
+                self._cache_stream_info(vid, info)
+                return info
+            finally:
+                event.set()
+                with self._extract_lock:
+                    self._extract_in_flight.pop(vid, None)
+
+    def warm_stream_info(self, link):
+        """Mulai ekstrak URL stream lagu ini di latar (non-blocking)
+        supaya pas gilirannya diputar, URL-nya sudah ada di cache
+        (bottleneck lagu pertama ~12 detik). Dipakai buat lagu pertama
+        hasil pencarian: ekstraknya tumpang-tindih dengan sisa
+        pencarian (Tier 2/3 + ranking), jadi tidak menambah waktu
+        tunggu. Kembalikan True kalau thread warm dimulai."""
+        vid = _video_id_from_link(link)
+        if not vid:
+            return False
+        with self._extract_lock:
+            hit = self._stream_url_cache.get(vid)
+            if hit and hit.get("expires", 0) > time.time():
+                return False
+            if vid in self._extract_in_flight:
+                return False
+            event = threading.Event()
+            self._extract_in_flight[vid] = event
+
+        def _warm():
+            try:
+                info = self._warm_ydl.extract_info(link, download=False)
+                self._cache_stream_info(vid, info)
+                print(f"[player] warm URL stream siap: {vid}")
+            except Exception as e:
+                print(f"[player] warm URL stream gagal {vid} ({e})")
+            finally:
+                event.set()
+                with self._extract_lock:
+                    self._extract_in_flight.pop(vid, None)
+
+        threading.Thread(target=_warm, daemon=True).start()
+        return True
+
     def _extract_stream_info(self, link):
         """Ekstrak info stream pakai cache URL (fix 3): URL stream hasil
         yt-dlp berlaku ~6 jam, jadi kalau lagu yang sama diminta lagi
         dalam 6 jam, pakai URL tersimpan tanpa ekstrak ulang (~5-9 detik
         hemat). URL kedaluwarsa dibuang dan diekstrak ulang. Info yang
         disimpan cuma field yang dipakai play_stream (url/title/id/
-        protocol/ext/duration) supaya ringan."""
+        protocol/ext/duration) supaya ringan. Ekstrak antar-thread
+        didedup (_extract_with_dedup) supaya warm + play_stream tidak
+        ekstrak video yang sama dua kali.
+        CATATAN (eksperimen, belum dicoba live): ytmusicapi.get_song
+        bisa memberi URL audio langsung (streamingData.adaptiveFormats,
+        itag 140 m4a) tanpa yt-dlp — tapi docstring-nya sendiri
+        memperingatkan signatureTimestamp bawaan "might result in
+        invalid streaming URLs", sebagian video mengembalikan
+        signatureCipher (tidak bisa didekode library ini), dan dari VM
+        tidak bisa diverifikasi (YouTube diblokir proxy). Jadi jalur
+        cepat itu TIDAK dipakai di sini; kalau mau dicoba, tes live di
+        Railway dulu: get_song -> pilih format audio -> HEAD Range
+        ke URL-nya (200/206 = bisa dipakai) -> fallback yt-dlp kalau
+        gagal."""
         vid = _video_id_from_link(link)
         if vid:
             hit = self._stream_url_cache.get(vid)
             if hit and hit.get("expires", 0) > time.time():
                 print(f"[player] cache URL stream dipakai: {vid}")
                 return dict(hit["info"])
+            return self._extract_with_dedup(link, vid, self.ydl)
         info = self.ydl.extract_info(link, download=False)
-        if vid and info and info.get("url"):
-            # Bersihkan entri kedaluwarsa supaya cache tidak membesar.
-            now = time.time()
-            for key in [k for k, v in self._stream_url_cache.items()
-                        if v.get("expires", 0) <= now]:
-                del self._stream_url_cache[key]
-            self._stream_url_cache[vid] = {
-                "info": {"url": info["url"],
-                         "title": info.get("title", ""),
-                         "id": info.get("id", vid),
-                         "protocol": info.get("protocol", ""),
-                         "ext": info.get("ext", ""),
-                         # Durasi ikut disimpan (batch 2): crossfade
-                         # butuh durasi buat fade-out, dan tanpa ini
-                         # lagu yang URL-nya dari cache tidak punya
-                         # durasi sehingga fade-out-nya dilewati.
-                         "duration": info.get("duration"),
-                         "_type": "video"},
-                "expires": now + _STREAM_URL_TTL,
-            }
         return info
 
     def prefetch_tracks(self, tracks):
@@ -2798,12 +3128,15 @@ class Player(mpv.MPV):
         with self._prefetch_lock:
             self._prefetched.clear()
 
-    def play_stream(self, link, by_user=False):
+    def play_stream(self, link, by_user=False, is_radio=False):
         """Plays the audio stream using yt_dlp. by_user=True kalau lagu
         ini dipilih langsung oleh pengguna (/p, /u, N, B, riwayat) —
         lagu itu jadi seed autoplay yang baru; kalau False (lagu dari
         autoplay), lagu cuma masuk riwayat + daftar 'diputar sejak
-        seed' supaya picker tidak mengulang artis yang baru diputar."""
+        seed' supaya picker tidak mengulang artis yang baru diputar.
+        is_radio=True kalau yang diputar itu radio (/radio): stream
+        langsung tak berujung — tanpa fallback unduh dan tanpa lanjut
+        autoplay/ulang saat berakhir."""
         try:
             print(f"[player] play_stream mulai: {link}")
             # Catat lagu yang mulai diputar (link-nya): _on_idle_active
@@ -2813,6 +3146,9 @@ class Player(mpv.MPV):
             # Dicatat di AWAL (sebelum prefetch/ekstrak) supaya jeda
             # ekstrak yang lambat tidak membuat guard ketinggalan.
             self._play_start_link = link
+            # Radio (/radio) atau stream audio langsung: tandai supaya
+            # fallback unduh + on_playback_end tidak salah jalan.
+            self._current_is_radio = bool(is_radio)
             # Jalur cepat (fix 4): file lokal hasil prefetch sudah siap —
             # putar langsung tanpa ekstrak (~5-9 detik) dan tanpa
             # buffering jaringan (~2-5 detik). Lagu /p pertama (belum
@@ -2841,6 +3177,12 @@ class Player(mpv.MPV):
                 self._media_title = info['title']
                 print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
             self.is_playing = True
+            # Watchdog: lagu baru mulai — reset deteksi macet (posisi
+            # terakhir + penanda sudah-skip; penghitung skip beruntun
+            # di-reset kalau lagu ini jalan, di _watchdog_check).
+            self._watchdog_last_pos = None
+            self._watchdog_last_pos_time = None
+            self._watchdog_fired = False
             # Catat waktu mulai + info lagu supaya kalau mpv gagal memuat
             # stream-nya diam-diam (mis. YouTube 403 karena mpv tidak
             # mengirim cookies), _on_idle_active bisa mencoba fallback
@@ -2859,9 +3201,13 @@ class Player(mpv.MPV):
                 print(f"[player] mpv.play kembali (tidak blokir)")
             except Exception as stream_err:
                 # mpv menolak URL stream-nya (mis. URL manifest/HLS YouTube):
-                # fallback ke unduh-dulu-putar-file-lokal.
-                print(f"[player] stream play gagal ({stream_err}); fallback: unduh dulu")
-                self._play_downloaded(link, info)
+                # fallback ke unduh-dulu-putar-file-lokal — KECUALI radio /
+                # stream audio langsung (tak berujung, tidak bisa diunduh).
+                if self._current_is_radio or _is_direct_audio_link(link):
+                    print(f"[player] stream radio gagal ({stream_err}); tanpa fallback unduh")
+                else:
+                    print(f"[player] stream play gagal ({stream_err}); fallback: unduh dulu")
+                    self._play_downloaded(link, info)
             self.current_link = link
             # Catat lagu yang mulai diputar ke riwayat autoplay + picker:
             # selalu masuk riwayat disk (anti-ulang); kalau dipilih user,
@@ -2894,7 +3240,11 @@ class Player(mpv.MPV):
             print(f"Error playing stream: {e}")
 
     def _play_downloaded(self, link, info):
-        """Unduh audio ke file lokal lalu putar file itu (fallback)."""
+        """Unduh audio ke file lokal lalu putar file itu (fallback).
+        DILARANG buat radio / stream audio langsung: stream itu tak
+        berujung — mengunduhnya memenuhi /tmp sampai bot mati."""
+        if getattr(self, "_current_is_radio", False) or _is_direct_audio_link(link):
+            raise RuntimeError("stream radio langsung tidak bisa diunduh")
         # Hapus file unduhan lagu sebelumnya supaya /tmp tidak penuh.
         if self._downloaded_file and os.path.exists(self._downloaded_file):
             try:
@@ -2961,13 +3311,21 @@ class Player(mpv.MPV):
                 or _start_link == getattr(self, 'current_link', None)
             )
             if played < 10 and _still_current and not getattr(self, '_download_fallback_tried', False):
-                self._download_fallback_tried = True
-                print(f"[player] lagu berhenti setelah {played:.1f} detik (gagal muat stream?); fallback: unduh dulu")
-                try:
-                    self._play_downloaded(self.current_link, getattr(self, '_current_info', None) or {})
-                    return
-                except Exception as e:
-                    print(f"[player] fallback unduh gagal: {e}")
+                # Radio / stream audio langsung: JANGAN fallback unduh
+                # (stream tak berujung memenuhi /tmp). Lagu radio yang
+                # gagal muat cukup berhenti; on_playback_end yang
+                # membereskannya (guard radio).
+                if getattr(self, "_current_is_radio", False) or \
+                        _is_direct_audio_link(getattr(self, "current_link", "") or ""):
+                    print(f"[player] radio gagal muat setelah {played:.1f} detik; tanpa fallback unduh")
+                else:
+                    self._download_fallback_tried = True
+                    print(f"[player] lagu berhenti setelah {played:.1f} detik (gagal muat stream?); fallback: unduh dulu")
+                    try:
+                        self._play_downloaded(self.current_link, getattr(self, '_current_info', None) or {})
+                        return
+                    except Exception as e:
+                        print(f"[player] fallback unduh gagal: {e}")
             self.is_playing = False
 
             # Stop observing idle-active to prevent further triggers 
@@ -2975,6 +3333,102 @@ class Player(mpv.MPV):
 
             if self.end_callback: 
                 self.end_callback()
+
+    # -- watchdog lagu macet (batch 3) --
+    # Penjaga di thread latar: kalau time-pos mpv tidak maju >30 detik
+    # padahal sedang memutar, lagunya macet (stream putus diam-diam) —
+    # watchdog_callback dipanggil (TTUtilities yang skip + PM).
+    # CATATAN (deteksi DIAM yang sebenarnya, belum dibuat): level audio
+    # = 0 padahal waktu jalan itu butuh properti 'audio-level' mpv
+    # atau filter lavfi 'silencedetect' di rantai `af` — keduanya tidak
+    # bisa diverifikasi dari VM (tidak ada libmpv; dukungan lavfi di
+    # build mpv Railway belum terkonfirmasi) dan filter lavfi berisiko
+    # merusak rantai loudnorm/EQ. Jadi bagian (b) ini DILEWATI; kalau
+    # mau dicoba, tes live di Railway dulu (cek properti audio-level
+    # dan `mpv --af=help` di hasil deploy). Watchdog time-pos di bawah
+    # sudah menangkap kasus yang penting (stream macet = tidak bunyi).
+
+    def _get_time_pos(self):
+        """Posisi putar sekarang (detik) atau None kalau tidak diketahui
+        (belum mulai / buffering / tidak ada lagu). time_pos = properti
+        mpv 'time-pos'; playback_time alias lamanya (dipakai get_duration)."""
+        for attr in ("time_pos", "playback_time"):
+            try:
+                val = getattr(self, attr, None)
+                if val is None:
+                    continue
+                return float(val)
+            except Exception:
+                continue
+        return None
+
+    def _watchdog_check(self, now):
+        """Satu langkah deteksi macet. Kembalikan True kalau lagu macet
+        dan harus di-skip (pemanggil yang memanggil callback). Dipakai
+        loop watchdog + tes."""
+        if not getattr(self, "is_playing", False):
+            self._watchdog_last_pos = None
+            self._watchdog_last_pos_time = None
+            self._watchdog_fired = False
+            return False
+        if getattr(self, "pause", False):
+            # Dijeda pengguna — time-pos memang tidak maju, bukan macet.
+            return False
+        pos = self._get_time_pos()
+        if pos is None:
+            # Belum ada posisi (lagu baru mulai / buffering) — beri waktu.
+            if self._watchdog_last_pos_time is None:
+                self._watchdog_last_pos_time = now
+            if now - self._watchdog_last_pos_time > _WATCHDOG_STUCK_SECS:
+                return self._watchdog_fire()
+            return False
+        if self._watchdog_last_pos is None or abs(pos - self._watchdog_last_pos) > 0.5:
+            # Maju — reset (termasuk penghitung skip beruntun).
+            self._watchdog_last_pos = pos
+            self._watchdog_last_pos_time = now
+            self._watchdog_fired = False
+            self._watchdog_consecutive_skips = 0
+            return False
+        # Tidak maju.
+        if self._watchdog_last_pos_time is None:
+            self._watchdog_last_pos_time = now
+            return False
+        if now - self._watchdog_last_pos_time > _WATCHDOG_STUCK_SECS:
+            return self._watchdog_fire()
+        return False
+
+    def _watchdog_fire(self):
+        """Lagu macet >30 detik. Kembalikan True kalau harus di-skip;
+        False kalau sudah terlalu banyak skip beruntun (berhenti skip,
+        jangan spam PM / jangan habiskan antrean karena jaringan yang
+        memang lambat). Sekali per lagu (_watchdog_fired)."""
+        if getattr(self, "_watchdog_fired", False):
+            return False
+        # Tandai sudah fire SEKALI per lagu (termasuk saat menolak karena
+        # sudah 3x skip) supaya loop watchdog tidak spam log tiap 10 detik.
+        self._watchdog_fired = True
+        if getattr(self, "_watchdog_consecutive_skips", 0) >= _WATCHDOG_MAX_SKIPS:
+            print("[watchdog] lagu macet, tapi sudah 3x skip beruntun — berhenti skip")
+            return False
+        self._watchdog_consecutive_skips += 1
+        print(f"[watchdog] lagu macet (time-pos diam >{_WATCHDOG_STUCK_SECS} detik); skip")
+        return True
+
+    def _watchdog_loop(self):
+        """Thread latar watchdog: cek tiap 10 detik; kalau macet,
+        panggil watchdog_callback (TTUtilities yang skip + PM)."""
+        while True:
+            try:
+                time.sleep(_WATCHDOG_INTERVAL)
+                if self._watchdog_check(time.time()):
+                    cb = getattr(self, "watchdog_callback", None)
+                    if cb:
+                        try:
+                            cb()
+                        except Exception as e:
+                            print(f"[watchdog] callback gagal ({e})")
+            except Exception as e:
+                print(f"[watchdog] loop gagal ({e})")
 
     def set_output_device(self):
         """Sets the output device based on the config file index."""
