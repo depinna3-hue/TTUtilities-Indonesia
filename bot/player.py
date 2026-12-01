@@ -352,6 +352,157 @@ def _is_version(title):
                       "remaster", "remastered", "extended", "radio edit", "edit")
 
 # ---------------------------------------------------------------------------
+# Perangkingan kecocokan pencarian (search relevance ranking) — ditulis
+# sendiri buat Nadia. MASALAHNYA (log live deployment 5617faa1, 1 Des
+# 19:17:28 WIB): Emon cari "putri gisella hari ini engkau di sana",
+# hasilnya 8, tapi yang pertama dimainkan "Ayah Aku Rindu (Live
+# Ngamen)" — lagu lain, artis lain — sementara lagu yang dicari ("Hari
+# Ini Engkau Disana" dari Putri Gisella) baru bunyi sesudah pencet N
+# dua kali (urutan ke-3). AKARNYA: search_youtube nurut urutan YouTube
+# Music apa adanya — tidak ada perangkingan kecocokan dengan kata
+# pencarian. CARA KERJA: tiap hasil diberi skor dari kecocokan kata
+# query dengan judul + artisnya, lalu diurutkan dari skor tertinggi;
+# yang tertinggi jadi results[0] dan langsung dimainkan /p seperti
+# biasa (aliran /p, N, B tidak berubah — cuma urutannya yang diperbaiki).
+# Yang dicontek dari Alpha/Parekoy: TIDAK ADA — dua-duanya tidak
+# memberi skor kecocokan ke hasil pencarian (Alpha menjawab dengan
+# daftar bernomor per pengguna, Parekoy percaya urutan YouTube / mode
+# Topic-only). Jadi rumus ini bikinan Nadia sendiri.
+#
+# RUMUS SKOR (per hasil):
+#   kata query = kata-kata inti query (_song_key, kata pengisi dibuang)
+#     yang panjangnya >= 3 huruf (kata 1-2 huruf seperti "di"/"ke"
+#     itu partikel — diabaikan supaya tidak menambah noise).
+#   +10  tiap kata query yang cocok dengan kata di judul (cocok = sama
+#        persis, atau yang satu terkandung di yang lain minimal 4 huruf
+#        — supaya "sana" cocok dengan "disana", "cinta" dengan
+#        "cintaku").
+#   +8   tiap kata query yang cocok dengan nama artis (dari channel /
+#        judul) tapi TIDAK ada di judul — artis yang dicari memang
+#        harus dihitung, tapi nilainya di bawah kecocokan judul.
+#   +25  kalau SEMUA kata query tercakup (di judul dan/atau artis) —
+#        ini yang membuat lagu yang dicari menang telak atas lagu lain
+#        yang cuma kebetulan cocok satu-dua kata.
+#   +20  kalau judul inti sama persis dengan query ("benci" vs "Benci").
+#   +6   kalau judul/channel resmi (kata "official" di judul, atau
+#        channel berakhiran "- Topic") — versi resmi didahulukan.
+#   -20  kalau judul mengandung kata penanda bukan-musik
+#        (_BAD_TITLE_WORDS) — jaring pengaman kalau filter lolos.
+#   -12  kalau judul itu versi live ("live" / "ngamen") — KECUALI query
+#        sendiri mengandung kata "live".
+#   -10  kalau judul itu cover — KECUALI query mengandung "cover".
+#   -8   kalau judul itu versi lain (remix/acoustic/dll.) — KECUALI
+#        query mengandung kata versi itu.
+#   -10  kalau judul itu karaoke/instrumental — KECUALI query
+#        mengandung kata itu.
+#   -15  kalau aksara judul beda dari aksara query (latin vs cyrillic
+#        / arabic / dll.).
+#   Seri (skor sama) = urutan asli YouTube Music dipertahankan (sort
+#   stabil). Ranking TIDAK MEMBUANG hasil apa pun — cuma mengurutkan;
+#   hasil skor rendah tetap bisa dijangkau lewat N/B. Beda dengan
+#   filter _looks_like_song yang menolak.
+# ---------------------------------------------------------------------------
+
+def _query_words(query):
+    """Kata-kata inti query buat perangkingan: _song_key (kata pengisi
+    dibuang, akhiran milik dilepas) lalu buang kata < 3 huruf."""
+    return [w for w in _song_key(query or "").split() if len(w) >= 3]
+
+def _word_matches(qw, words):
+    """Apakah kata query qw cocok dengan salah satu kata di words?
+    Cocok = sama persis, atau yang satu terkandung di yang lain
+    (minimal 4 huruf di sisi yang terkandung) — 'sana' cocok dengan
+    'disana', 'cinta' dengan 'cintaku'."""
+    for w in words:
+        if qw == w:
+            return True
+        if len(qw) >= 4 and qw in w:
+            return True
+        if len(w) >= 4 and w in qw:
+            return True
+    return False
+
+def _search_rank_score(query, q_words, title, channel=""):
+    """Skor kecocokan satu hasil pencarian dengan query (lihat rumus
+    di atas). Kembalikan (skor, alasan-singkat)."""
+    title_words = _song_key(title).split()
+    artist_words = set(_artist_from_channel(channel).split())
+    artist_words.update(_artist_from_title(title, channel).split())
+    score = 0
+    why = []
+    matched = 0
+    for qw in q_words:
+        if _word_matches(qw, title_words):
+            score += 10
+            matched += 1
+        elif _word_matches(qw, artist_words):
+            score += 8
+            matched += 1
+    if q_words and matched == len(q_words):
+        score += 25
+        why.append("semua-kata-cocok")
+    # Judul inti sama persis dengan query — TAPI hanya kalau judulnya
+    # bersih (tanpa kata penanda bukan-musik): versi karaoke/cover dari
+    # lagu yang sama tidak boleh dapat bonus "persis" (isi kurungnya
+    # sudah dibuang _song_key, jadi "(Karaoke)" tidak kelihatan di kunci).
+    if (_song_key(title) and _song_key(title) == _song_key(query)
+            and not _BAD_TITLE_WORDS.search(title or "")):
+        score += 20
+        why.append("judul-persis")
+    if _is_official(title) or (channel or "").strip().lower().endswith("- topic"):
+        score += 6
+        why.append("official")
+    if _BAD_TITLE_WORDS.search(title or ""):
+        score -= 20
+        why.append("kata-bukan-musik")
+    q_lower = (query or "").lower()
+    if "live" not in q_lower and (_is_live_word(title) or "ngamen" in (title or "").lower()):
+        score -= 12
+        why.append("live")
+    if "cover" not in q_lower and _is_cover(title):
+        score -= 10
+        why.append("cover")
+    if _is_version(title) and not any(
+            v in q_lower for v in ("remix", "acoustic", "unplugged",
+                                   "remaster", "extended", "radio edit",
+                                   "version", "edit")):
+        score -= 8
+        why.append("versi")
+    if not any(k in q_lower for k in ("karaoke", "instrumental")) and \
+            _title_has(title, "karaoke", "instrumental"):
+        score -= 10
+        why.append("karaoke/instrumental")
+    if _script_of(title) != _script_of(query):
+        score -= 15
+        why.append("aksara-beda")
+    return score, ",".join(why) if why else "-"
+
+def _rank_search_results(query, results):
+    """Urutkan hasil pencarian dari skor kecocokan tertinggi (lihat
+    rumus di atas). Kembalikan daftar BARU yang sudah diurutkan;
+    daftar masuk tidak diubah. Seri = urutan asli dipertahankan
+    (sorted stabil). Mencetak baris log 3 teratas buat diagnosa."""
+    if not results:
+        return results
+    q_words = _query_words(query)
+    scored = []
+    for idx, item in enumerate(results):
+        title = item.get("title", "") if isinstance(item, dict) else ""
+        channel = item.get("channel", "") if isinstance(item, dict) else ""
+        score, why = _search_rank_score(query, q_words, title, channel)
+        scored.append((idx, score, why, item))
+    # Skor tertinggi dulu; seri = indeks asli terkecil dulu.
+    scored.sort(key=lambda t: (-t[1], t[0]))
+    ranked = [item for _, _, _, item in scored]
+    top = ", ".join(
+        f"#{i + 1} \"{it.get('title', '')[:40]}\" ({s}, {w})"
+        for i, (_, s, w, it) in enumerate(scored[:3]))
+    print(f"[search] ranked #1 \"{scored[0][3].get('title', '')}\" "
+          f"(score {scored[0][1]}, {scored[0][2]}) dari {len(results)} "
+          f"hasil untuk \"{query}\" | teratas: {top}")
+    return ranked
+
+# ---------------------------------------------------------------------------
 # Riwayat autoplay di file disk + picker berskor (ditulis ulang dari
 # pelajaran cara kerja Alpha Music Bot dan Parekoy — bukan salinan kode
 # mereka). Otak pemilih = Alpha: seed = lagu terakhir yang dipilih user;
@@ -1211,6 +1362,7 @@ class Player(mpv.MPV):
                         if not link or "watch?v=" not in link:
                             continue
                         title = entry.get("title") or ""
+                        channel = (entry.get("channel") or entry.get("uploader") or "")
                         if link:
                             # Saring video bukan-musik (cara Alpha Music
                             # Bot: _songlike) — tolak judul berita /
@@ -1220,7 +1372,7 @@ class Player(mpv.MPV):
                             # Perjalanan Karier ... Poppy Mercury ||
                             # Mega Musik Dalam Berita" tertolak di sini.
                             if filter_titles and not _looks_like_song(title, entry.get("duration")):
-                                rejected.append({"title": title, "link": link})
+                                rejected.append({"title": title, "link": link, "channel": channel})
                                 continue
                             # Hapus duplikat lagu: pencarian lagu spesifik sering
                             # mengembalikan lagu YANG SAMA dari banyak pengunggah
@@ -1235,7 +1387,7 @@ class Player(mpv.MPV):
                             if key and any(_same_song(title, prev) for prev in seen_titles):
                                 continue
                             seen_titles.add(title)
-                            results.append({"title": title, "link": link})
+                            results.append({"title": title, "link": link, "channel": channel})
                 info = None
                 try:
                     from urllib.parse import quote_plus
@@ -1270,6 +1422,14 @@ class Player(mpv.MPV):
             if not results and rejected:
                 print(f"[search] semua {len(rejected)} hasil ditolak filter lagu; pakai hasil apa adanya")
                 results = rejected[:10]
+            # Urutkan berdasarkan kecocokan dengan kata pencarian
+            # (perangkingan): yang paling cocok jadi nomor satu dan
+            # langsung dimainkan /p — dulu urutan YouTube Music dipakai
+            # apa adanya, sampai lagu yang salah ("Ayah Aku Rindu (Live
+            # Ngamen)") menang atas lagu yang dicari ("Hari Ini Engkau
+            # Disana" Putri Gisella) cuma karena urutannya di depan.
+            if results:
+                results = _rank_search_results(query, results)
             if callback:
                 callback(results)
 
