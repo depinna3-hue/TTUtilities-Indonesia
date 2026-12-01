@@ -39,7 +39,14 @@ _FILLER_WORDS = {
 # Perjalanan Karier dan Kepergian Cepat Poppy Mercury || Mega Musik
 # Dalam Berita"). Catatan: kata "live" saja TIDAK masuk daftar — lagu
 # versi live itu lagu beneran (cuma kena penalti skor di picker);
-# yang ditolak cuma "live stream/livestream".
+# yang ditolak cuma "live stream/livestream". DITAMBAH "ngamen" (1 Des
+# 2026, perintah Emon "samain kayak Parekoy/Alfia"): versi Live Ngamen
+# ditolak keras — Emon terus dapat "(Live Ngamen)" berurutan dan harus
+# skip tiap beberapa detik. "live" saja tetap TIDAK masuk daftar
+# (konser live resmi itu lagu beneran, cuma kena penalti skor).
+# Pengecualian ala Alpha: kalau query mengandung "ngamen" (pengguna
+# memang mau ngamen) saringan mati (filter_titles), dan kalau semua
+# hasil ditolak, hasil apa adanya dipakai (rejected).
 _BAD_TITLE_WORDS = re.compile(
     r"(?i)\b(?:reaction|reacts|reacting|karaoke|instrumental|minus\s+one|"
     r"backing\s+track|tutorial|lesson|chords|how\s+to\s+play|drum\s+cover|"
@@ -51,7 +58,7 @@ _BAD_TITLE_WORDS = re.compile(
     r"greatest\s+hits|top\s+\d+|hits\s+(?:of\s+)?(?:19|20)\d\d|\d+\s+songs|"
     r"love\s+songs\s+20\d*|tiktok\s+(?:mix|compilation)|dance\s+practice|"
     r"fancam|fan\s*cam|stage\s+mix|choreography|lyric\s+prank|parody|review|"
-    r"explained|live\s*stream(?:ing)?|24\s*/\s*7|radio\s+24|full\s+concert|"
+    r"explained|live\s*stream(?:ing)?|ngamen|24\s*/\s*7|radio\s+24|full\s+concert|"
     r"full\s+show|documentary|dokumenter|full\s+movie|movie|episode|"
     r"ep\.?\s*\d+|berita|news|ceramah|khutbah|pengajian|drama|sinetron|"
     r"drakor|sandiwara|polisi|police|penyidikan|penyidik|investigation)\b"
