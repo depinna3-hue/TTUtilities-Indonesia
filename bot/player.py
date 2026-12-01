@@ -10,13 +10,16 @@ import yt_dlp
 # Kata pengisi yang dihapus saat membandingkan judul lagu, supaya lagu yang
 # SAMA dari pengunggah berbeda tetap dikenali sebagai satu lagu walau
 # judulnya beda-beda ("Merayu Tuhan", "Merayu Tuhan - Gisella (Official
-# Video)", "Putri Gisella - WASIAT CINTAKU ... MERAYU TUHAN ...").
+# Video)", "Putri Gisella - WASIAT CINTAKU ... MERAYU TUHAN ...",
+# "BENCI - KARAOKE DANGDUT JADUL MANTUL - NADA CEWE").
 _FILLER_WORDS = {
     "feat", "ft", "featuring", "cover", "official", "lyrics", "lyric",
     "video", "music", "audio", "hd", "4k", "remix", "live", "version",
     "trending", "populer", "terpopuler", "lagu", "viral", "terbaru",
     "full", "album", "single", "clip", "mv", "hq", "sd", "remaster",
-    "remastered", "acoustic", "karaoke", "lirik", "terjemahan",
+    "remastered", "acoustic", "akustik", "karaoke", "lirik", "terjemahan",
+    "dangdut", "koplo", "jadul", "mantul", "nada", "cewe", "cewek",
+    "cowo", "cowok", "pria", "wanita", "instrumental", "minus",
 }
 
 def _song_key(title):
@@ -67,6 +70,17 @@ def _same_song(title_a, title_b):
     wa = ka.split()
     wb = kb.split()
     if len(wa) < 2 or len(wb) < 2:
+        # Salah satu judul intinya cuma SATU kata (mis. "Benci"):
+        # tidak ada frasa 2 kata untuk dibandingkan. Anggap sama kalau
+        # kata tunggal itu (>= 4 huruf) muncul di judul lainnya —
+        # "Benci" vs "BENCI - KARAOKE DANGDUT" itu lagu yang sama,
+        # walau versi karaoke. (Risiko kecil: "Cinta" vs "Cinta Tak
+        # Berujung" ikut dianggap sama — masih lebih baik daripada
+        # lagu yang sama diputar berulang-ulang.)
+        if len(wa) == 1 and len(wa[0]) >= 4 and wa[0] in wb:
+            return True
+        if len(wb) == 1 and len(wb[0]) >= 4 and wb[0] in wa:
+            return True
         return False
     bigrams_b = set(zip(wb, wb[1:]))
     return any(pair in bigrams_b for pair in zip(wa, wa[1:]))
@@ -144,17 +158,24 @@ class Player(mpv.MPV):
             results = []
             seen_titles = set()
             try:
-                # Cari di YouTube MUSIC dulu (ytmsearch) supaya hasilnya
-                # cuma lagu — ytsearch biasa sering mengembalikan video
-                # bukan-musik (mis. cari "bertahan sakit berkulit" malah
-                # dapat video dokter "Penyakit Autoimun" / "Herpes" yang
-                # ikut diputar autoplay dan bikin Emon bingung).
+                # Cari di YouTube MUSIC dulu supaya hasilnya cuma lagu —
+                # ytsearch biasa sering mengembalikan video bukan-musik
+                # (mis. cari "bertahan sakit berkulit" malah dapat video
+                # dokter "Penyakit Autoimun" / "Herpes", atau cari "benci"
+                # dapat video motivasi "Move On" yang ikut diputar dan
+                # bikin Emon bingung).
+                # CARA: buka URL pencarian music.youtube.com langsung —
+                # awalan ytmsearch TIDAK ADA di yt-dlp (tidak ada
+                # extractor YoutubeMusicSearchIE; yang ada cuma
+                # YoutubeMusicSearchURLIE untuk URL music.youtube.com).
                 # Kalau YouTube Music kosong/gagal, jatuh ke ytsearch biasa.
                 info = None
                 try:
-                    info = self.search_ydl.extract_info(f"ytmsearch20:{query}", download=False)
+                    from urllib.parse import quote_plus
+                    ytm_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
+                    info = self.search_ydl.extract_info(ytm_url, download=False)
                 except Exception as ytm_err:
-                    print(f"[search] ytmsearch gagal ({ytm_err}); fallback ke ytsearch")
+                    print(f"[search] YouTube Music gagal ({ytm_err}); fallback ke ytsearch")
                     info = None
                 if not info or not info.get("entries"):
                     info = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
