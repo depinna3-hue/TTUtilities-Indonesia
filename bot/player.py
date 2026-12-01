@@ -21,14 +21,27 @@ _FILLER_WORDS = {
 
 def _song_key(title):
     """Judul inti lagu: huruf kecil, tanpa tanda baca, tanpa isi kurung,
-    tanpa kata pengisi. Dipakai untuk mengenali lagu yang sama dari
-    pengunggah berbeda walau judul lengkapnya beda."""
+    tanpa kata pengisi, dan tanpa akhiran milik (-ku/-mu/-nya) supaya
+    'Harga Diri' dan 'Harga Diriku' dikenali sebagai lagu yang sama.
+    Dipakai untuk mengenali lagu yang sama dari pengunggah berbeda
+    walau judul lengkapnya beda."""
     t = (title or "").lower()
     # Hapus isi dalam kurung / kurung siku (biasanya "official video", "lyrics").
     t = re.sub(r"\([^)]*\)", " ", t)
     t = re.sub(r"\[[^\]]*\]", " ", t)
     t = "".join(c for c in t if c.isalnum() or c.isspace())
-    words = [w for w in t.split() if w not in _FILLER_WORDS]
+    words = []
+    for w in t.split():
+        if w in _FILLER_WORDS:
+            continue
+        # Lepas akhiran milik (-ku/-mu/-nya) kalau batangnya masih >= 3
+        # huruf, supaya 'diriku'/'dirimu'/'dirinya' jadi 'diri' (lagu
+        # yang sama), tapi 'aku'/'buku'/'ilmu' tidak rusak (batang < 3).
+        for suffix in ("nya", "ku", "mu"):
+            if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+                w = w[:-len(suffix)]
+                break
+        words.append(w)
     return " ".join(words)
 
 def _same_song(title_a, title_b):

@@ -1403,11 +1403,31 @@ class TTUtilities(TeamTalk):
 
         def play_next_track():
             if self.player.search_results:
-                if self.player.current_search_index < len(self.player.search_results) - 1:
+                total = len(self.player.search_results)
+                try:
+                    current_title = self.player.search_results[self.player.current_search_index].get("title", "")
+                except (IndexError, AttributeError, TypeError):
+                    current_title = ""
+                # Cari lagu BERIKUTNYA yang lagunya BEDA (bukan varian
+                # lagu yang sama dengan judul beda-beda) — loncati semua
+                # yang _same_song dengan lagu sekarang, putar sekali
+                # keliling daftar kalau perlu. Kalau seluruh daftar cuma
+                # satu lagu itu-itu saja, tetap mainkan lagu berikutnya
+                # (indeks+1) supaya tombol N tidak diam.
+                target = None
+                for step in range(1, total + 1):
+                    idx = (self.player.current_search_index + step) % total
+                    title = self.player.search_results[idx].get("title", "")
+                    if not _same_song(title, current_title):
+                        target = idx
+                        break
+                if target is None:
+                    target = min(self.player.current_search_index + 1, total - 1)
+                if target != self.player.current_search_index:
                     self.loading_new_track = True
-                    self.player.current_search_index += 1
-                    next_video_link = self.player.search_results[self.player.current_search_index]['link']
-                    next_video_title = self.player.search_results[self.player.current_search_index]['title']
+                    self.player.current_search_index = target
+                    next_video_link = self.player.search_results[target]['link']
+                    next_video_title = self.player.search_results[target]['title']
                     self.player.current_link=next_video_link
                     self.player.stop()
                     self.enableVoiceTransmission(True)
@@ -1640,7 +1660,11 @@ class TTUtilities(TeamTalk):
         sedang diputar). Lagu baru ditambahkan ke daftar supaya musik
         jalan terus tanpa mengulang. Jumlah lagu baru memang acak (kadang
         15, kadang 10, kadang 7, kadang 1) — tergantung apa yang
-        dikembalikan YouTube untuk lagu itu."""
+        dikembalikan YouTube untuk lagu itu.
+        Tambahan: ambil rekomendasi LEBIH AWAL kalau sisa lagu yang
+        BEDA dari lagu sekarang tinggal 2 atau kurang (mis. daftar
+        isinya varian lagu yang sama semua) — supaya daftar cepat
+        keisi lagu beda-beda dan tidak membosankan."""
         if not self.autoplay:
             return
         if self._fetching_recommendations:
@@ -1651,7 +1675,21 @@ class TTUtilities(TeamTalk):
                 return
             remaining = len(results) - self.player.current_search_index - 1
             if remaining > 4:
-                return
+                # Daftar masih panjang, tapi kalau sisa lagu yang BEDA
+                # dari lagu sekarang tinggal dikit (sisanya varian lagu
+                # yang sama), ambil rekomendasi sekarang juga.
+                try:
+                    current_title = results[self.player.current_search_index].get("title", "")
+                except (IndexError, AttributeError, TypeError):
+                    return
+                different = 0
+                for item in results[self.player.current_search_index + 1:]:
+                    if not _same_song(item.get("title", ""), current_title):
+                        different += 1
+                        if different > 2:
+                            break
+                if different > 2:
+                    return
             current_link = self.player.current_link or ""
             video_id = ""
             if "watch?v=" in current_link:
