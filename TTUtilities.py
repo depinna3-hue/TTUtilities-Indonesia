@@ -113,6 +113,9 @@ class TTUtilities(TeamTalk):
         # dan musik tidak pernah habis/mengulang. Penanda supaya tidak ada
         # dua pengambilan rekomendasi yang jalan bersamaan.
         self._fetching_recommendations = False
+        # Video terakhir yang sudah diambil rekomendasinya (supaya tidak
+        # mengambil rekomendasi yang sama berulang-ulang untuk satu lagu).
+        self._last_recommendation_video_id = ""
         # Pengumuman musik di channel: bawaan MATI (Emon, 1 Des 2026).
         # Kalau nyala, bot kirim "meminta memutar" dll ke channel saat musik
         # diputar; kalau mati, musik tetap bunyi tapi tanpa tulisan di channel.
@@ -1376,6 +1379,12 @@ class TTUtilities(TeamTalk):
                     print(f"[search] play_stream mulai: {first_video_title}")
                     self.player.play_stream(first_video_link)
                     print(f"[search] play_stream kembali, kirim Memutar ke PM")
+                    # Autoplay: begitu lagu pertama mulai, langsung ambil
+                    # rekomendasi lagu mirip di latar supaya habis lagu
+                    # ini langsung masuk lagu artis lain yang mirip
+                    # (Putri Gisella -> Andika Mahesa) — tidak perlu
+                    # menunggu daftar habis dulu.
+                    self._maybe_fetch_recommendations()
                     # Kalau perintah dari PM, konfirmasi ke PM (ala MediaStreamer);
                     # kalau dari channel, umumkan ke channel hanya bila music_announce nyala.
                     if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
@@ -1654,17 +1663,21 @@ class TTUtilities(TeamTalk):
         self._maybe_fetch_recommendations()
 
     def _maybe_fetch_recommendations(self):
-        """Autoplay ala Rocky/MediaStreamer: kalau autoplay nyala dan sisa
-        lagu di daftar tinggal 4 atau kurang, ambil rekomendasi lagu mirip
-        dari Mix YouTube di thread latar (tidak menghentikan lagu yang
-        sedang diputar). Lagu baru ditambahkan ke daftar supaya musik
-        jalan terus tanpa mengulang. Jumlah lagu baru memang acak (kadang
-        15, kadang 10, kadang 7, kadang 1) — tergantung apa yang
-        dikembalikan YouTube untuk lagu itu.
-        Tambahan: ambil rekomendasi LEBIH AWAL kalau sisa lagu yang
+        """Autoplay ala Rocky/MediaStreamer: kalau autoplay nyala, ambil
+        rekomendasi lagu mirip dari Mix YouTube di thread latar (tidak
+        menghentikan lagu yang sedang diputar). Lagu baru disisipkan
+        TEPAT SETELAH lagu yang sedang diputar supaya artisnya cepat
+        berganti — mis. habis Putri Gisella langsung Andika Mahesa,
+        terus ganti-ganti tanpa bosan (kayak MediaStreamer). Jumlah lagu
+        baru memang acak (kadang 15, kadang 10, kadang 7, kadang 1) —
+        tergantung apa yang dikembalikan YouTube untuk lagu itu.
+        Rekomendasi diambil LEBIH AWAL (sisa lagu tinggal 15 atau
+        kurang, bukan cuma pas mau habis) supaya variasinya cepat masuk.
+        Tambahan: ambil rekomendasi LEBIH AWAL lagi kalau sisa lagu yang
         BEDA dari lagu sekarang tinggal 2 atau kurang (mis. daftar
         isinya varian lagu yang sama semua) — supaya daftar cepat
-        keisi lagu beda-beda dan tidak membosankan."""
+        keisi lagu beda-beda dan tidak membosankan. Satu lagu cuma
+        diambil rekomendasinya sekali (dicatat video_id-nya)."""
         if not self.autoplay:
             return
         if self._fetching_recommendations:
@@ -1674,7 +1687,7 @@ class TTUtilities(TeamTalk):
             if not results:
                 return
             remaining = len(results) - self.player.current_search_index - 1
-            if remaining > 4:
+            if remaining > 15:
                 # Daftar masih panjang, tapi kalau sisa lagu yang BEDA
                 # dari lagu sekarang tinggal dikit (sisanya varian lagu
                 # yang sama), ambil rekomendasi sekarang juga.
@@ -1696,6 +1709,10 @@ class TTUtilities(TeamTalk):
                 video_id = current_link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
             if not video_id:
                 return
+            # Sudah pernah ambil rekomendasi untuk lagu ini? Lewati.
+            if video_id == self._last_recommendation_video_id:
+                return
+            self._last_recommendation_video_id = video_id
         except (IndexError, AttributeError, TypeError):
             return
         self._fetching_recommendations = True
@@ -1714,6 +1731,13 @@ class TTUtilities(TeamTalk):
                 except (AttributeError, TypeError):
                     pass
                 added = 0
+                # Sisipkan lagu baru TEPAT SETELAH lagu yang sedang
+                # diputar (bukan di ujung daftar) supaya artisnya cepat
+                # berganti — habis Putri Gisella langsung Andika Mahesa.
+                try:
+                    insert_at = self.player.current_search_index + 1
+                except (AttributeError, TypeError):
+                    insert_at = len(self.player.search_results or [])
                 for song in (new_songs or []):
                     if added >= 15:
                         break
@@ -1728,7 +1752,7 @@ class TTUtilities(TeamTalk):
                         continue
                     existing_titles.append(title)
                     try:
-                        self.player.search_results.append({"title": title, "link": link})
+                        self.player.search_results.insert(insert_at + added, {"title": title, "link": link})
                     except (AttributeError, TypeError):
                         break
                     added += 1
