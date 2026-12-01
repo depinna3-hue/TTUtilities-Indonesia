@@ -1,8 +1,17 @@
 import mpv
+import os
 import threading
 import time
 from bot.config_handler import ConfigHandler
 import yt_dlp
+
+# Cookies YouTube (file cookies.txt di root proyek, TIDAK ikut ke GitHub).
+# Tanpa cookies, YouTube memblokir ekstraksi stream dari IP Railway dengan
+# "Sign in to confirm you're not a bot". Kalau file tidak ada, yt-dlp jalan
+# tanpa cookies (pencarian tetap jalan, pemutaran bisa kena bot-check).
+_COOKIES_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cookies.txt")
+_YDL_COOKIES = {"cookiefile": _COOKIES_PATH} if os.path.exists(_COOKIES_PATH) else {}
 
 class Player(mpv.MPV):
     config_handler = ConfigHandler()
@@ -19,12 +28,14 @@ class Player(mpv.MPV):
         self.set_output_device()
         # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
         # memulai alur device-code interaktif dan macet menunggu kode, jadi
-        # lagu tidak pernah diputar. Ekstraksi tanpa login sudah cukup.
+        # lagu tidak pernah diputar. Ekstraksi memakai cookies (kalau ada)
+        # supaya YouTube tidak memblokir dengan bot-check.
         self.ydl = yt_dlp.YoutubeDL({
             'format': 'bestaudio[ext=m4a]/bestaudio/best', 
             'noplaylist': True,
             'extract-audio': True,
             'audio-format': 'm4a',
+            **_YDL_COOKIES,
         })
         # Lightweight client used only for searching (flat extraction: no
         # per-video info fetch). youtube-search-python is unmaintained and
@@ -34,6 +45,7 @@ class Player(mpv.MPV):
             'noplaylist': True,
             'extract_flat': True,
             'skip_download': True,
+            **_YDL_COOKIES,
         })
 
     def search_youtube(self, query, callback=None):
