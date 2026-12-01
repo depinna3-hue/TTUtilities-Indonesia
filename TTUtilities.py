@@ -615,14 +615,58 @@ class TTUtilities(TeamTalk):
 
         # Perintah PM tanpa garis miring, ala MediaStreamer: kalau pesan PM
         # diawali kata perintah musik (p, s, n, b, ap, umumkan, u, v, r, d),
-        # tambahkan "/" di depan supaya dispatch biasa yang menanganinya.
+        # langsung panggil handler-nya (tanpa ubah szMessage, karena handler
+        # memecah pesan pakai spasi dan tidak butuh "/" di depannya).
         # Di channel tetap harus pakai "/" seperti biasa.
         if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
             msg_text = ttstr(textmessage.szMessage).strip()
             if msg_text and not msg_text.startswith("/"):
                 first_word = msg_text.split(maxsplit=1)[0].lower()
-                if first_word in ("p", "s", "n", "b", "ap", "umumkan", "u", "v", "r", "d", "gl", "help"):
-                    textmessage.szMessage = ttstr("/" + msg_text)
+                if first_word == "p" and len(msg_text.split(maxsplit=1)) > 1:
+                    self.handle_youtube_search(textmessage)
+                    return
+                elif first_word == "p":
+                    self.handle_pause(textmessage)
+                    return
+                elif first_word == "s":
+                    self.handle_stop(textmessage)
+                    return
+                elif first_word == "n":
+                    self.handle_next_track(textmessage)
+                    return
+                elif first_word == "b":
+                    self.handle_previous_track(textmessage)
+                    return
+                elif first_word == "ap":
+                    self.handle_autoplay(textmessage)
+                    return
+                elif first_word == "umumkan":
+                    self.handle_music_announce(textmessage)
+                    return
+                elif first_word == "u":
+                    self.handle_play(textmessage)
+                    return
+                elif first_word == "v":
+                    self.handle_change_volume(textmessage)
+                    return
+                elif first_word == "r":
+                    self.handle_recent_history(textmessage)
+                    return
+                elif first_word == "d":
+                    self.get_duration(textmessage)
+                    return
+                elif first_word == "gl":
+                    self.get_video_link(textmessage)
+                    return
+                elif first_word == "help":
+                    self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
+                Oleh tim Blind Masters
+                https://blindmasters.org""")
+                    self.privateMessage(textmessage.nFromUserID, "Perintah yang tersedia:")
+                    for command, description in self.commands.items():
+                        message = f"{command} : {description}"
+                        self.privateMessage(textmessage.nFromUserID, message)
+                    return
 
         if textmessage.szMessage.startswith(ttstr("/weather")):
             command, *rest = ttstr(textmessage.szMessage).split(maxsplit=1)
@@ -1292,7 +1336,9 @@ class TTUtilities(TeamTalk):
             self.player.current_link=link
             self.enableVoiceTransmission(True)
             self.player.play_stream(link)
-            if self.music_announce:
+            if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                self.privateMessage(textmessage.nFromUserID, f"Memutar dari tautan: {self.player.media_title}")
+            elif self.music_announce:
                 self.send_message(f"{ttstr(user.szNickname)} meminta memutar dari tautan")
             self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
         except ValueError:
@@ -1321,11 +1367,18 @@ class TTUtilities(TeamTalk):
                     self.player.current_link=first_video_link
                     self.enableVoiceTransmission(True)
                     self.player.play_stream(first_video_link)
-                    if self.music_announce:
+                    # Kalau perintah dari PM, konfirmasi ke PM (ala MediaStreamer);
+                    # kalau dari channel, umumkan ke channel hanya bila music_announce nyala.
+                    if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                        self.privateMessage(textmessage.nFromUserID, f"Memutar: {first_video_title} \U0001f3b5")
+                    elif self.music_announce:
                         self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
                 else:
-                    self.send_message(f"Tidak ada hasil untuk '{query}'.")
+                    if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                        self.privateMessage(textmessage.nFromUserID, f"Tidak ada hasil untuk '{query}'.")
+                    else:
+                        self.send_message(f"Tidak ada hasil untuk '{query}'.")
 
             self.player.search_youtube(query, callback=search_callback)
 
