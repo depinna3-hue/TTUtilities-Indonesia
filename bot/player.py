@@ -1,10 +1,62 @@
 import glob
 import mpv
 import os
+import re
 import threading
 import time
 from bot.config_handler import ConfigHandler
 import yt_dlp
+
+# Kata pengisi yang dihapus saat membandingkan judul lagu, supaya lagu yang
+# SAMA dari pengunggah berbeda tetap dikenali sebagai satu lagu walau
+# judulnya beda-beda ("Merayu Tuhan", "Merayu Tuhan - Gisella (Official
+# Video)", "Putri Gisella - WASIAT CINTAKU ... MERAYU TUHAN ...").
+_FILLER_WORDS = {
+    "feat", "ft", "featuring", "cover", "official", "lyrics", "lyric",
+    "video", "music", "audio", "hd", "4k", "remix", "live", "version",
+    "trending", "populer", "terpopuler", "lagu", "viral", "terbaru",
+    "full", "album", "single", "clip", "mv", "hq", "sd", "remaster",
+    "remastered", "acoustic", "karaoke", "lirik", "terjemahan",
+}
+
+def _song_key(title):
+    """Judul inti lagu: huruf kecil, tanpa tanda baca, tanpa isi kurung,
+    tanpa kata pengisi. Dipakai untuk mengenali lagu yang sama dari
+    pengunggah berbeda walau judul lengkapnya beda."""
+    t = (title or "").lower()
+    # Hapus isi dalam kurung / kurung siku (biasanya "official video", "lyrics").
+    t = re.sub(r"\([^)]*\)", " ", t)
+    t = re.sub(r"\[[^\]]*\]", " ", t)
+    t = "".join(c for c in t if c.isalnum() or c.isspace())
+    words = [w for w in t.split() if w not in _FILLER_WORDS]
+    return " ".join(words)
+
+def _same_song(title_a, title_b):
+    """Apakah dua judul itu lagu yang sama (walau pengunggahnya beda)?
+    Sama kalau judul intinya sama persis, atau salah satu judul inti
+    terkandung di judul inti lainnya (minimal 8 karakter), atau keduanya
+    berbagi frasa 2 kata berurutan (mis. 'merayu tuhan' ada di 'Merayu
+    Tuhan - Gisella' maupun di kompilasi '... MERAYU TUHAN ...', dan
+    'semua tentang kita' ada di versi Peterpan maupun Ariel Noah).
+    Frasa bersama dipakai karena judul lagu spesifik sering muncul dalam
+    bentuk berbeda: artis di tengah judul, kompilasi multi-lagu, atau
+    dinyanyikan ulang artis lain."""
+    ka = _song_key(title_a)
+    kb = _song_key(title_b)
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    if len(ka) >= 8 and ka in kb:
+        return True
+    if len(kb) >= 8 and kb in ka:
+        return True
+    wa = ka.split()
+    wb = kb.split()
+    if len(wa) < 2 or len(wb) < 2:
+        return False
+    bigrams_b = set(zip(wb, wb[1:]))
+    return any(pair in bigrams_b for pair in zip(wa, wa[1:]))
 
 # Cookies YouTube (file cookies.txt di root proyek, TIDAK ikut ke GitHub).
 # Tanpa cookies, YouTube memblokir ekstraksi stream dari IP Railway dengan
@@ -97,18 +149,19 @@ class Player(mpv.MPV):
                         continue
                     title = entry.get("title") or ""
                     if link:
-                        # Hapus duplikat judul: pencarian lagu spesifik sering
+                        # Hapus duplikat lagu: pencarian lagu spesifik sering
                         # mengembalikan lagu YANG SAMA dari banyak pengunggah
-                        # (judul sama persis) — kalau ikut semua, autoplay
-                        # muter lagu yang sama berulang-ulang. Bandingkan
-                        # judul yang sudah dinormalisasi (huruf kecil, tanpa
-                        # tanda baca & spasi ganda) supaya "Lagu X (Official)"
-                        # dan "lagu x" tetap dianggap satu lagu.
-                        norm = "".join(c for c in title.lower() if c.isalnum() or c.isspace())
-                        norm = " ".join(norm.split())
-                        if norm and norm in seen_titles:
+                        # dengan judul beda-beda ("Merayu Tuhan", "Merayu
+                        # Tuhan - Gisella (Official Video)", kompilasi
+                        # "WASIAT CINTAKU ... MERAYU TUHAN ...") — kalau
+                        # ikut semua, autoplay muter lagu yang sama
+                        # berulang-ulang. Bandingkan judul inti (tanpa kata
+                        # pengisi & isi kurung); lagu dianggap sama kalau
+                        # judul intinya sama atau saling terkandung.
+                        key = _song_key(title)
+                        if key and any(_same_song(title, prev) for prev in seen_titles):
                             continue
-                        seen_titles.add(norm)
+                        seen_titles.add(title)
                         results.append({"title": title, "link": link})
             except Exception as e:
                 print(f"Error searching YouTube: {e}")
@@ -168,7 +221,7 @@ class Player(mpv.MPV):
                 if first:
                     info = first
             direct_link = info['url']
-            self.media_title = info['title']
+            self._media_title = info['title']
             print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
             self.is_playing = True
             # Catat waktu mulai + info lagu supaya kalau mpv gagal memuat
@@ -191,8 +244,8 @@ class Player(mpv.MPV):
             print(f"[player] observe idle-active mulai")
             self.observe_property('idle-active', self._on_idle_active)
             print(f"[player] observe idle-active selesai")
-            self.add_to_recent_history(self.media_title, link)
-            print(f"[player] play_stream selesai: {self.media_title}")
+            self.add_to_recent_history(self._media_title, link)
+            print(f"[player] play_stream selesai: {self._media_title}")
 
         except Exception as e:
             print(f"Error playing stream: {e}")

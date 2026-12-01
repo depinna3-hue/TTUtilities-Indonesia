@@ -29,7 +29,7 @@ from bot.config_handler import ConfigHandler
 from bot.help import HelpCommands
 import string
 import yt_dlp
-from bot.player import Player
+from bot.player import Player, _song_key, _same_song
 from bot.account import Account
 
 def load_messages(filename):
@@ -1275,7 +1275,7 @@ class TTUtilities(TeamTalk):
         except ValueError:
             if self.player.current_link is not None:
                 threading.Thread(target=self._download_and_upload, args=(user_id, self.player.current_link)).start()
-                self.privateMessage(user_id, f"Mengunduh: {self.player.media_title}")
+                self.privateMessage(user_id, f"Mengunduh: {self.player._media_title}")
             else:
                 self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /dl <tautan_youtube>")
 
@@ -1343,10 +1343,10 @@ class TTUtilities(TeamTalk):
             self.enableVoiceTransmission(True)
             self.player.play_stream(link)
             if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
-                self.privateMessage(textmessage.nFromUserID, f"Memutar dari tautan: {self.player.media_title}")
+                self.privateMessage(textmessage.nFromUserID, f"Memutar dari tautan: {self.player._media_title}")
             elif self.music_announce:
                 self.send_message(f"{ttstr(user.szNickname)} meminta memutar dari tautan")
-            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
         except ValueError:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
 
@@ -1382,7 +1382,7 @@ class TTUtilities(TeamTalk):
                         self.privateMessage(textmessage.nFromUserID, f"Memutar: {first_video_title} \U0001f3b5")
                     elif self.music_announce:
                         self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
-                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
+                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
                     print(f"[search] callback selesai")
                 else:
                     if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
@@ -1536,7 +1536,7 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
 
-        title=self.player.media_title
+        title=self.player._media_title
         if self.player.playback_time is None:
             self.privateMessage(textmessage.nFromUserID, "Maaf, tidak ada yang bisa dijeda.")
             return
@@ -1608,9 +1608,6 @@ class TTUtilities(TeamTalk):
             current_title = self.player.search_results[self.player.current_search_index].get("title", "")
         except (IndexError, AttributeError, TypeError):
             current_title = ""
-        def _norm(t):
-            return " ".join("".join(c for c in (t or "").lower() if c.isalnum() or c.isspace()).split())
-        current_norm = _norm(current_title)
         tried = 0
         total = len(self.player.search_results)
         while tried < total:
@@ -1620,7 +1617,7 @@ class TTUtilities(TeamTalk):
                 self.player.current_search_index = 0
             tried += 1
             next_title = self.player.search_results[self.player.current_search_index].get("title", "")
-            if _norm(next_title) != current_norm or tried >= total:
+            if not _same_song(next_title, current_title) or tried >= total:
                 break
         next_link = self.player.search_results[self.player.current_search_index]['link']
         next_title = self.player.search_results[self.player.current_search_index]['title']
@@ -1667,17 +1664,15 @@ class TTUtilities(TeamTalk):
 
         def _on_recommendations(new_songs):
             try:
-                def _norm(t):
-                    return " ".join("".join(c for c in (t or "").lower() if c.isalnum() or c.isspace()).split())
-                existing = set()
+                existing_titles = []
                 try:
                     for item in (self.player.search_results or []):
-                        existing.add(_norm(item.get("title", "")))
+                        existing_titles.append(item.get("title", ""))
                 except (AttributeError, TypeError):
                     pass
                 try:
                     for title in (self.player.recent_history or {}).keys():
-                        existing.add(_norm(title))
+                        existing_titles.append(title)
                 except (AttributeError, TypeError):
                     pass
                 added = 0
@@ -1688,9 +1683,12 @@ class TTUtilities(TeamTalk):
                     link = song.get("link", "")
                     if not title or not link:
                         continue
-                    if _norm(title) in existing:
+                    # Lagu dianggap sudah ada kalau judul intinya sama
+                    # dengan lagu di daftar/riwayat (lagu yang sama dari
+                    # pengunggah berbeda, atau kompilasi yang memuatnya).
+                    if any(_same_song(title, prev) for prev in existing_titles):
                         continue
-                    existing.add(_norm(title))
+                    existing_titles.append(title)
                     try:
                         self.player.search_results.append({"title": title, "link": link})
                     except (AttributeError, TypeError):
@@ -1748,8 +1746,8 @@ class TTUtilities(TeamTalk):
             index = int(index_str)
             self.enableVoiceTransmission(True)
             result = self.player.play_from_history(index)
-            self.send_message(f"{ttstr(user.szNickname)} meminta memutar {self.player.media_title} dari riwayat \U0001f3b5")
-            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
+            self.send_message(f"{ttstr(user.szNickname)} meminta memutar {self.player._media_title} dari riwayat \U0001f3b5")
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
         except (ValueError, IndexError):
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /r <nomor>")
 
