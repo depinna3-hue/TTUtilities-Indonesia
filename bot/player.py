@@ -3,6 +3,7 @@ import mpv
 import os
 import random
 import re
+import requests
 import threading
 import time
 from bot.config_handler import ConfigHandler
@@ -422,6 +423,201 @@ def _is_live_word(title):
 def _is_version(title):
     return _title_has(title, "version", "remix", "acoustic", "unplugged",
                       "remaster", "remastered", "extended", "radio edit", "edit")
+
+# ---------------------------------------------------------------------------
+# Rantai filter audio mpv (batch 2 overhaul: lirik + crossfade + EQ/efek)
+# — dibangun dinamis dari setting yang tersimpan. `af` di mpv sekarang
+# cuma loudnorm (cara Parekoy: semua lagu dipaksa ke -14 LUFS supaya
+# kerasnya rata). Setelah batch ini, rantai = loudnorm (selalu) + EQ
+# (kalau preset bukan flat) + atempo (kalau kecepatan bukan 1.0) +
+# afade (kalau crossfade > 0: fade-in 2 detik di awal + fade-out di
+# akhir lagu kalau durasinya diketahui). Urutan: loudnorm dulu (ratakan
+# kerasnya), lalu EQ (bentuk suara), lalu atempo (kecepatan), lalu
+# afade (memudar) — afade di akhir supaya fade-nya dihitung dari suara
+# yang sudah diratakan + di-EQ.
+# ---------------------------------------------------------------------------
+_LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
+
+# Preset EQ: daftar (frekuensi Hz, gain dB) per preset. Dipakai filter
+# mpv `equalizer` (satu filter per band; width_type/width pakai bawaan
+# mpv: 1 oktaf). flat = tanpa EQ (rantai cuma loudnorm).
+_EQ_PRESETS = {
+    "flat": [],
+    "bass": [(60, 6), (230, 4), (1000, -2)],
+    "vokal": [(100, -2), (1000, 3), (3000, 4), (8000, 2)],
+    "treble": [(100, -2), (4000, 4), (8000, 5), (12000, 4)],
+    "dance": [(60, 5), (1000, -2), (8000, 4)],
+}
+
+# Batas crossfade + kecepatan (sama dengan validasi di setter).
+_CROSSFADE_MAX = 10
+_SPEED_MIN = 0.5
+_SPEED_MAX = 2.0
+
+# CATATAN 8D/reverb (batch 2, dievaluasi lalu DILEWATI — jangan
+# dipaksakan): mpv TIDAK punya filter reverb bawaan (aecho itu echo,
+# bukan reverb; reverb konvolusi `afir` butuh file impulse-response
+# yang tidak ada), dan 8D butuh pan yang berubah-ubah seiring waktu
+# (filter `pan`/`stereotools` mpv itu statis; cara FFmpeg-nya
+# `apulsator` lewat `lavfi` tidak bisa diverifikasi live dari VM —
+# tidak ada mpv di sini dan dukungan lavfi di build mpv Railway belum
+# terkonfirmasi). Jadi 8D/reverb tidak dibuat di batch ini.
+
+
+def _build_audio_chain(eq_preset="flat", speed=1.0, crossfade_secs=0,
+                       duration=None):
+    """Bangun rantai `af` mpv dari setting sekarang. Pure (gampang
+    dites): loudnorm selalu ada; EQ cuma kalau preset bukan flat;
+    atempo cuma kalau kecepatan bukan 1.0; afade cuma kalau crossfade
+    > 0 (fade-in 2 detik di awal; fade-out sepanjang crossfade di
+    akhir lagu kalau durasinya diketahui dan lagunya cukup panjang —
+    durasi harus > crossfade + 5 detik supaya fade-out tidak mulai
+    sebelum lagu benar-benar berjalan)."""
+    parts = [_LOUDNORM]
+    for freq, gain in _EQ_PRESETS.get(eq_preset or "flat", []):
+        parts.append(f"equalizer=f={freq}:g={gain}")
+    try:
+        speed = float(speed)
+    except (TypeError, ValueError):
+        speed = 1.0
+    if speed != 1.0:
+        parts.append(f"atempo={speed:g}")
+    try:
+        crossfade_secs = int(crossfade_secs)
+    except (TypeError, ValueError):
+        crossfade_secs = 0
+    if crossfade_secs > 0:
+        parts.append("afade=t=in:st=0:d=2")
+        try:
+            dur = float(duration) if duration is not None else None
+        except (TypeError, ValueError):
+            dur = None
+        if dur is not None and dur > crossfade_secs + 5:
+            parts.append(
+                f"afade=t=out:st={dur - crossfade_secs:g}:d={crossfade_secs}")
+    return ",".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Lirik via lrclib (batch 2) — GRATIS, tanpa kunci, tanpa akun. lrclib
+# itu sumber yang dipakai MediaStreamer buat lirik. Dua endpoint:
+#   GET /api/get?artist_name=...&track_name=... (satu lagu, 404 kalau
+#       tidak ada)
+#   GET /api/search?q=... (daftar hasil; ambil yang pertama yang punya
+#       plainLyrics)
+# Lirik Indonesia tidak selalu ada di lrclib — itu wajar; kalau tidak
+# ketemu, pemanggil membalas ramah (bukan error).
+# ---------------------------------------------------------------------------
+LRCLIB_BASE = "https://lrclib.net/api"
+_LYRICS_TIMEOUT = 8  # detik (lrclib biasanya < 2 detik)
+
+
+def fetch_lyrics(artist, title, timeout=_LYRICS_TIMEOUT):
+    """Ambil lirik satu lagu dari lrclib (/api/get). Kembalikan dict
+    {"lyrics", "artist", "title"} atau None kalau tidak ketemu /
+    gagal. Tidak pernah raise."""
+    artist = (artist or "").strip()
+    title = (title or "").strip()
+    if not artist or not title:
+        return None
+    try:
+        resp = requests.get(
+            LRCLIB_BASE + "/get",
+            params={"artist_name": artist, "track_name": title},
+            timeout=timeout)
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    lyrics = (data or {}).get("plainLyrics") or ""
+    if not lyrics.strip():
+        return None
+    return {"lyrics": lyrics,
+            "artist": data.get("artistName") or artist,
+            "title": data.get("trackName") or title}
+
+
+def search_lyrics(query, timeout=_LYRICS_TIMEOUT):
+    """Cari lirik di lrclib (/api/search). Ambil hasil pertama yang
+    punya plainLyrics. Kembalikan dict seperti fetch_lyrics atau
+    None. Tidak pernah raise."""
+    query = (query or "").strip()
+    if not query:
+        return None
+    try:
+        resp = requests.get(
+            LRCLIB_BASE + "/search",
+            params={"q": query}, timeout=timeout)
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        results = resp.json()
+    except Exception:
+        return None
+    for item in (results or []):
+        if not isinstance(item, dict):
+            continue
+        lyrics = item.get("plainLyrics") or ""
+        if lyrics.strip():
+            return {"lyrics": lyrics,
+                    "artist": item.get("artistName") or "",
+                    "title": item.get("trackName") or query}
+    return None
+
+
+def split_lyrics_text(text, limit=1000):
+    """Potong lirik jadi beberapa potongan (maks `limit` karakter per
+    potongan) supaya muat di PM. Potong di batas baris supaya baris
+    tidak terpotong di tengah; baris yang sendirian lebih panjang
+    dari limit dipotong keras. Kembalikan list potongan (tanpa
+    potongan kosong)."""
+    if not (text or "").strip():
+        return []
+    chunks = []
+    current = ""
+    for line in (text or "").splitlines():
+        if len(current) + len(line) + (1 if current else 0) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+            current = line
+        else:
+            current = current + "\n" + line if current else line
+    if current:
+        chunks.append(current)
+    return [c for c in chunks if c.strip()]
+
+
+def parse_lyrics_query(query):
+    """Urai query /lirik: 'Artis - Judul' -> (artis, judul); kalau
+    tidak ada ' - ', (None, query)."""
+    query = (query or "").strip()
+    if " - " in query:
+        artist, _, title = query.partition(" - ")
+        return (artist.strip() or None, title.strip())
+    return (None, query)
+
+
+def track_lyrics_query(track):
+    """Artis + judul dari lagu yang sedang diputar (dict _current_track:
+    {id, title, channel, artist}). Kalau judulnya 'Artis - Judul',
+    pakai itu; kalau tidak, artis dari field artist/channel."""
+    track = track or {}
+    title = (track.get("title") or "").strip()
+    artist = (track.get("artist") or track.get("channel") or "").strip()
+    if " - " in title:
+        art, _, tit = title.partition(" - ")
+        return (art.strip() or artist, tit.strip())
+    return (artist, title)
 
 # ---------------------------------------------------------------------------
 # Perangkingan kecocokan pencarian (search relevance ranking) — ditulis
@@ -1406,7 +1602,15 @@ class Player(mpv.MPV):
         # pelan sendiri. Dipasang di mpv lewat properti 'af' — berlaku
         # untuk SEMUA pemutaran musik, baik jalur stream maupun file
         # unduhan (fallback), karena filter menempel di mpv-nya.
-        self.af = "loudnorm=I=-14:TP=-1.5:LRA=11"
+        # Setting audio (crossfade/EQ/kecepatan, batch 2) tersimpan di
+        # file — dibaca di sini supaya sesudah restart bot, setting
+        # yang terakhir dipakai tetap berlaku. Rantai `af` dibangun
+        # dari setting itu (lihat _build_audio_chain).
+        self._crossfade_secs = self._read_crossfade()
+        self._eq_preset = self._read_eq_preset()
+        self._speed = self._read_speed()
+        self.af = _build_audio_chain(
+            self._eq_preset, self._speed, self._crossfade_secs)
         # Perbaikan kecepatan (fix 5): mpv buffering kecil supaya cepat
         # bunyi — cache 2 detik (bawaan 10) + readahead 1 detik. Hanya
         # memengaruhi buffering, BUKAN rantai suara (loudnorm + volume
@@ -1535,6 +1739,23 @@ class Player(mpv.MPV):
             'socket_timeout': 15,
             **_YDL_COOKIES,
         })
+
+    def _apply_audio_chain(self, duration=None):
+        """Bangun ulang rantai `af` dari setting sekarang (loudnorm +
+        EQ + atempo + afade) dan pasang ke mpv. Dipanggil saat setting
+        berubah dan sebelum tiap lagu diputar (supaya fade-out memakai
+        durasi lagu itu). Kalau duration tidak dikasih, pakai durasi
+        lagu yang sedang diputar (self._current_info) kalau ada."""
+        if duration is None:
+            try:
+                duration = (getattr(self, "_current_info", None) or {}).get("duration")
+            except Exception:
+                duration = None
+        self.af = _build_audio_chain(
+            getattr(self, "_eq_preset", "flat"),
+            getattr(self, "_speed", 1.0),
+            getattr(self, "_crossfade_secs", 0),
+            duration)
 
     def _read_autoplay_mode(self):
         """Baca mode autoplay tersimpan (mix/artist). Bawaan mix."""
@@ -1666,6 +1887,112 @@ class Player(mpv.MPV):
             return 0
         choices = [i for i in range(total) if i != current]
         return random.choice(choices)
+
+    # -- crossfade / EQ / kecepatan (batch 2) ---------------------------
+    def _read_crossfade(self):
+        """Baca crossfade tersimpan (detik 0-10). Bawaan 0 (mati)."""
+        try:
+            with open(self._mode_path("crossfade.txt"),
+                      "r", encoding="utf-8") as f:
+                secs = int(f.read().strip())
+            if 0 <= secs <= _CROSSFADE_MAX:
+                return secs
+        except (OSError, AttributeError, ValueError):
+            pass
+        return 0
+
+    @property
+    def crossfade_secs(self):
+        """Crossfade saat ini (detik 0-10; 0 = mati)."""
+        return getattr(self, "_crossfade_secs", 0)
+
+    def set_crossfade(self, secs):
+        """Ganti crossfade + simpan ke file + terapkan ke rantai `af`.
+        Kembalikan False kalau di luar 0-10."""
+        try:
+            secs = int(secs)
+        except (TypeError, ValueError):
+            return False
+        if secs < 0 or secs > _CROSSFADE_MAX:
+            return False
+        self._crossfade_secs = secs
+        try:
+            with open(self._mode_path("crossfade.txt"),
+                      "w", encoding="utf-8") as f:
+                f.write(str(secs) + "\n")
+        except OSError as e:
+            print(f"[crossfade] setting gagal disimpan ({e})")
+        self._apply_audio_chain()
+        return True
+
+    def _read_eq_preset(self):
+        """Baca preset EQ tersimpan. Bawaan flat."""
+        try:
+            with open(self._mode_path("eq_preset.txt"),
+                      "r", encoding="utf-8") as f:
+                preset = f.read().strip().lower()
+            if preset in _EQ_PRESETS:
+                return preset
+        except (OSError, AttributeError):
+            pass
+        return "flat"
+
+    @property
+    def eq_preset(self):
+        """Preset EQ saat ini."""
+        return getattr(self, "_eq_preset", "flat")
+
+    def set_eq_preset(self, preset):
+        """Ganti preset EQ + simpan ke file + terapkan ke rantai `af`.
+        Kembalikan False kalau preset tidak dikenal."""
+        preset = (preset or "").strip().lower()
+        if preset not in _EQ_PRESETS:
+            return False
+        self._eq_preset = preset
+        try:
+            with open(self._mode_path("eq_preset.txt"),
+                      "w", encoding="utf-8") as f:
+                f.write(preset + "\n")
+        except OSError as e:
+            print(f"[eq] preset gagal disimpan ({e})")
+        self._apply_audio_chain()
+        return True
+
+    def _read_speed(self):
+        """Baca kecepatan putar tersimpan (0.5-2.0). Bawaan 1.0."""
+        try:
+            with open(self._mode_path("speed.txt"),
+                      "r", encoding="utf-8") as f:
+                speed = float(f.read().strip())
+            if _SPEED_MIN <= speed <= _SPEED_MAX:
+                return speed
+        except (OSError, AttributeError, ValueError):
+            pass
+        return 1.0
+
+    @property
+    def speed(self):
+        """Kecepatan putar saat ini (1.0 = normal)."""
+        return getattr(self, "_speed", 1.0)
+
+    def set_speed(self, value):
+        """Ganti kecepatan putar + simpan ke file + terapkan ke rantai
+        `af`. Kembalikan False kalau di luar 0.5-2.0."""
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return False
+        if value < _SPEED_MIN or value > _SPEED_MAX:
+            return False
+        self._speed = value
+        try:
+            with open(self._mode_path("speed.txt"),
+                      "w", encoding="utf-8") as f:
+                f.write(str(value) + "\n")
+        except OSError as e:
+            print(f"[cepat] kecepatan gagal disimpan ({e})")
+        self._apply_audio_chain()
+        return True
 
     # -- daftar pencarian per pengguna --------------------------------------
     def set_search_user(self, username):
@@ -2249,7 +2576,7 @@ class Player(mpv.MPV):
         dalam 6 jam, pakai URL tersimpan tanpa ekstrak ulang (~5-9 detik
         hemat). URL kedaluwarsa dibuang dan diekstrak ulang. Info yang
         disimpan cuma field yang dipakai play_stream (url/title/id/
-        protocol/ext) supaya ringan."""
+        protocol/ext/duration) supaya ringan."""
         vid = _video_id_from_link(link)
         if vid:
             hit = self._stream_url_cache.get(vid)
@@ -2269,6 +2596,11 @@ class Player(mpv.MPV):
                          "id": info.get("id", vid),
                          "protocol": info.get("protocol", ""),
                          "ext": info.get("ext", ""),
+                         # Durasi ikut disimpan (batch 2): crossfade
+                         # butuh durasi buat fade-out, dan tanpa ini
+                         # lagu yang URL-nya dari cache tidak punya
+                         # durasi sehingga fade-out-nya dilewati.
+                         "duration": info.get("duration"),
                          "_type": "video"},
                 "expires": now + _STREAM_URL_TTL,
             }
@@ -2422,6 +2754,11 @@ class Player(mpv.MPV):
             self._play_start_time = time.time()
             self._current_info = info
             self._download_fallback_tried = False
+            # Terapkan rantai audio (loudnorm + EQ + atempo + afade)
+            # buat lagu ini — fade-out memakai durasi lagu ini kalau
+            # diketahui (jalur stream); jalur prefetch tidak punya
+            # durasi, jadi fade-out dilewati (fade-in tetap jalan).
+            self._apply_audio_chain(duration=info.get("duration"))
             try:
                 print(f"[player] mpv.play mulai")
                 self.play(direct_link)
@@ -2489,6 +2826,9 @@ class Player(mpv.MPV):
         # tetap tahu lagu ini yang sedang diputar.
         self._play_start_time = time.time()
         self._play_start_link = link
+        # Rantai audio buat file lokal ini (durasi dari info yang
+        # sama seperti jalur stream).
+        self._apply_audio_chain(duration=info.get("duration"))
         self.play(local_file)
 
     def pause_stream(self):

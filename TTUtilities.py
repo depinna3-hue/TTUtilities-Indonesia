@@ -29,7 +29,7 @@ from bot.config_handler import ConfigHandler
 from bot.help import HelpCommands
 import string
 import yt_dlp
-from bot.player import Player, _song_key, _same_song
+from bot.player import Player, _song_key, _same_song, _EQ_PRESETS, fetch_lyrics, search_lyrics, split_lyrics_text, parse_lyrics_query, track_lyrics_query
 from bot.account import Account
 
 def load_messages(filename):
@@ -624,7 +624,8 @@ class TTUtilities(TeamTalk):
 
         # Perintah PM tanpa garis miring, ala MediaStreamer: kalau pesan PM
         # diawali kata perintah musik (p, s, n, b, ap, umumkan, u, v, r, d,
-        # ulang, acak, suka, favorit, hapusfavorit), langsung panggil
+        # ulang, acak, suka, favorit, hapusfavorit, lirik, crossfade, eq,
+        # cepat), langsung panggil
         # handler-nya (tanpa ubah szMessage, karena handler memecah pesan
         # pakai spasi dan tidak butuh "/" di depannya).
         # Di channel tetap harus pakai "/" seperti biasa.
@@ -685,6 +686,18 @@ class TTUtilities(TeamTalk):
                     return
                 elif first_word == "hapusfavorit":
                     self.handle_favorite_remove(textmessage)
+                    return
+                elif first_word == "lirik":
+                    self.handle_lyrics(textmessage)
+                    return
+                elif first_word == "crossfade":
+                    self.handle_crossfade(textmessage)
+                    return
+                elif first_word == "eq":
+                    self.handle_eq(textmessage)
+                    return
+                elif first_word == "cepat":
+                    self.handle_speed(textmessage)
                     return
                 elif first_word == "help":
                     self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
@@ -879,6 +892,14 @@ class TTUtilities(TeamTalk):
             self.handle_favorites_list(textmessage)
         elif textmessage.szMessage.startswith(ttstr("/hapusfavorit")):
             self.handle_favorite_remove(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/lirik")):
+            self.handle_lyrics(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/crossfade")):
+            self.handle_crossfade(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/eq")):
+            self.handle_eq(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/cepat")):
+            self.handle_speed(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
             self.handle_seek_forward(textmessage)
         elif textmessage.szMessage.startswith(ttstr("-")):
@@ -1617,6 +1638,181 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, f"Dihapus dari favorit: {removed}")
         else:
             self.privateMessage(textmessage.nFromUserID, "Nomor favorit nggak ada, coba /favorit dulu ya.")
+
+    def handle_lyrics(self, textmessage: TextMessage):
+        """Lirik (/lirik): tanpa argumen, lirik lagu yang sedang
+        diputar; dengan argumen (/lirik <judul lagu>), cari lirik lagu
+        itu. Lirik diambil dari lrclib (gratis, tanpa kunci) dan
+        dikirim via PM (dipotong ~1000 karakter per PM). Pengambilan
+        lirik jalan di thread latar supaya bot tetap responsif.
+        Konfirmasi ke PM pengirim."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        text = ttstr(textmessage.szMessage).strip()
+        parts = text.split(" ", 1)
+        query = parts[1].strip() if len(parts) > 1 else ""
+        user_id = textmessage.nFromUserID
+        if query:
+            # /lirik <judul> — cari di lrclib (coba artis-judul dulu,
+            # kalau gagal coba pencarian bebas).
+            artist, title = parse_lyrics_query(query)
+            self.privateMessage(user_id, f"Mencari lirik: {query}...")
+            threading.Thread(
+                target=self._lyrics_search_worker,
+                args=(user_id, query, artist, title),
+                daemon=True).start()
+            return
+        # /lirik — lirik lagu yang sedang diputar.
+        track = getattr(self.player, "_current_track", None) or {}
+        if not self.player.is_playing or not track.get("title"):
+            self.privateMessage(user_id, "Tidak ada lagu yang sedang diputar. Coba /lirik <judul lagu> ya.")
+            return
+        artist, title = track_lyrics_query(track)
+        self.privateMessage(user_id, f"Mencari lirik: {title}...")
+        threading.Thread(
+            target=self._lyrics_fetch_worker,
+            args=(user_id, artist, title),
+            daemon=True).start()
+
+    def _lyrics_search_worker(self, user_id, query, artist, title):
+        """Thread latar /lirik <judul>: ambil lirik lalu kirim via PM."""
+        result = None
+        try:
+            if artist and title:
+                result = fetch_lyrics(artist, title)
+            if not result:
+                result = search_lyrics(query)
+        except Exception:
+            result = None
+        self._send_lyrics_result(user_id, result, query)
+
+    def _lyrics_fetch_worker(self, user_id, artist, title):
+        """Thread latar /lirik (lagu yang sedang diputar): ambil lirik
+        lalu kirim via PM. Kalau artisnya kosong, cari bebas pakai
+        judulnya; kalau /api/get gagal, coba pencarian bebas."""
+        result = None
+        try:
+            if artist and title:
+                result = fetch_lyrics(artist, title)
+            if not result:
+                result = search_lyrics(title)
+        except Exception:
+            result = None
+        self._send_lyrics_result(user_id, result, title)
+
+    def _send_lyrics_result(self, user_id, result, label):
+        """Kirim hasil lirik via PM: judul dulu, lalu liriknya
+        potong-potong. Kalau tidak ketemu, balas ramah (lirik
+        Indonesia tidak selalu ada di lrclib — itu wajar)."""
+        if not result or not (result.get("lyrics") or "").strip():
+            self.privateMessage(user_id, f"Lirik {label} belum ketemu, maaf ya. Coba judul lain.")
+            return
+        title = result.get("title") or label
+        artist = result.get("artist") or ""
+        header = f"Lirik: {title}" + (f" - {artist}" if artist else "")
+        chunks = split_lyrics_text(result["lyrics"])
+        if not chunks:
+            self.privateMessage(user_id, f"Lirik {label} belum ketemu, maaf ya.")
+            return
+        self.privateMessage(user_id, header)
+        for chunk in chunks:
+            self.privateMessage(user_id, chunk)
+
+    def handle_crossfade(self, textmessage: TextMessage):
+        """Crossfade (/crossfade): tanpa argumen tampilkan setting
+        sekarang; /crossfade <detik 0-10> (0 = mati, bawaan 0).
+        Lagu memudar di akhir dan masuk mulus di awal lagu
+        berikutnya (fade-in 2 detik + fade-out sepanjang setting).
+        Konfirmasi ke PM pengirim. Setting tersimpan di file."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        parts = ttstr(textmessage.szMessage).strip().split()
+        arg = parts[1] if len(parts) > 1 else ""
+        if arg == "":
+            secs = self.player.crossfade_secs
+            if secs == 0:
+                self.privateMessage(textmessage.nFromUserID, "Crossfade: mati. Pakai /crossfade <detik 0-10> buat nyalain.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, f"Crossfade: {secs} detik. Lagu memudar di akhir dan masuk mulus di awal lagu berikutnya.")
+            return
+        try:
+            secs = int(arg)
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /crossfade <detik 0-10> — 0 buat matiin.")
+            return
+        if secs < 0 or secs > 10:
+            self.privateMessage(textmessage.nFromUserID, "Crossfade cuma 0 sampai 10 detik ya.")
+            return
+        if not self.player.set_crossfade(secs):
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /crossfade <detik 0-10> — 0 buat matiin.")
+            return
+        if secs == 0:
+            self.privateMessage(textmessage.nFromUserID, "Crossfade: mati.")
+        else:
+            self.privateMessage(textmessage.nFromUserID, f"Crossfade: {secs} detik 🎵 Lagu memudar di akhir dan masuk mulus di awal lagu berikutnya.")
+
+    def handle_eq(self, textmessage: TextMessage):
+        """EQ (/eq): tanpa argumen tampilkan preset sekarang + daftar
+        preset; /eq <preset> (flat/bass/vokal/treble/dance).
+        Konfirmasi ke PM pengirim. Preset tersimpan di file."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        parts = ttstr(textmessage.szMessage).strip().split()
+        arg = parts[1].lower() if len(parts) > 1 else ""
+        preset_list = ", ".join(sorted(_EQ_PRESETS.keys()))
+        if arg == "":
+            self.privateMessage(textmessage.nFromUserID, f"EQ sekarang: {self.player.eq_preset}. Preset: {preset_list}. Pakai /eq <preset> buat ganti.")
+            return
+        if arg not in _EQ_PRESETS:
+            self.privateMessage(textmessage.nFromUserID, f"Preset EQ nggak dikenal. Pilih: {preset_list}.")
+            return
+        if not self.player.set_eq_preset(arg):
+            self.privateMessage(textmessage.nFromUserID, f"Preset EQ nggak dikenal. Pilih: {preset_list}.")
+            return
+        if arg == "flat":
+            self.privateMessage(textmessage.nFromUserID, "EQ: flat (tanpa EQ, suara normal).")
+        else:
+            self.privateMessage(textmessage.nFromUserID, f"EQ: {arg} 🎵 Suaranya udah disetel {arg}.")
+
+    def handle_speed(self, textmessage: TextMessage):
+        """Kecepatan putar (/cepat): tanpa argumen tampilkan kecepatan
+        sekarang; /cepat <0.5-2.0> (1.0 = normal). Kecepatan mengubah
+        nada (pitch) karena pakai atempo. Konfirmasi ke PM pengirim.
+        Kecepatan tersimpan di file."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        parts = ttstr(textmessage.szMessage).strip().split()
+        arg = parts[1] if len(parts) > 1 else ""
+        if arg == "":
+            speed = self.player.speed
+            if speed == 1.0:
+                self.privateMessage(textmessage.nFromUserID, "Kecepatan: normal (1.0x). Pakai /cepat <0.5-2.0> buat ganti.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, f"Kecepatan: {speed:g}x. Pakai /cepat 1 buat balik normal.")
+            return
+        try:
+            speed = float(arg)
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /cepat <0.5-2.0> — 1.0 itu normal.")
+            return
+        if speed < 0.5 or speed > 2.0:
+            self.privateMessage(textmessage.nFromUserID, "Kecepatan cuma 0.5 sampai 2.0 ya (1.0 itu normal).")
+            return
+        if not self.player.set_speed(speed):
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /cepat <0.5-2.0> — 1.0 itu normal.")
+            return
+        if speed == 1.0:
+            self.privateMessage(textmessage.nFromUserID, "Kecepatan: normal (1.0x).")
+        else:
+            self.privateMessage(textmessage.nFromUserID, f"Kecepatan: {speed:g}x 🎵 Lagunya jadi lebih {'cepat' if speed > 1.0 else 'lambat'} (nadanya ikut berubah ya).")
 
     def handle_youtube_search(self, textmessage: TextMessage):
         user=self.getUser(textmessage.nFromUserID)
