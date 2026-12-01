@@ -107,6 +107,12 @@ class TTUtilities(TeamTalk):
         # selesai bot otomatis muter lagu berikutnya dari hasil pencarian,
         # jadi musiknya jalan terus dan lagunya ganti-ganti.
         self.autoplay = False
+        # Autoplay ala Rocky/MediaStreamer (rekomendasi tanpa henti): kalau
+        # daftar lagu tinggal sedikit, bot otomatis mengambil rekomendasi
+        # lagu mirip dari Mix YouTube supaya daftar terus terisi lagu baru
+        # dan musik tidak pernah habis/mengulang. Penanda supaya tidak ada
+        # dua pengambilan rekomendasi yang jalan bersamaan.
+        self._fetching_recommendations = False
         # Pengumuman musik di channel: bawaan MATI (Emon, 1 Des 2026).
         # Kalau nyala, bot kirim "meminta memutar" dll ke channel saat musik
         # diputar; kalau mati, musik tetap bunyi tapi tanpa tulisan di channel.
@@ -1622,6 +1628,76 @@ class TTUtilities(TeamTalk):
             self.send_message(f"Autoplay memutar: {next_title} 🎵")
         self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} 🎵"))
         self.loading_new_track = False
+        # Autoplay ala Rocky: kalau sisa lagu tinggal sedikit, ambil
+        # rekomendasi lagu mirip di latar supaya daftar terus terisi.
+        self._maybe_fetch_recommendations()
+
+    def _maybe_fetch_recommendations(self):
+        """Autoplay ala Rocky/MediaStreamer: kalau autoplay nyala dan sisa
+        lagu di daftar tinggal 4 atau kurang, ambil rekomendasi lagu mirip
+        dari Mix YouTube di thread latar (tidak menghentikan lagu yang
+        sedang diputar). Lagu baru ditambahkan ke daftar supaya musik
+        jalan terus tanpa mengulang. Jumlah lagu baru memang acak (kadang
+        15, kadang 10, kadang 7, kadang 1) — tergantung apa yang
+        dikembalikan YouTube untuk lagu itu."""
+        if not self.autoplay:
+            return
+        if self._fetching_recommendations:
+            return
+        try:
+            results = self.player.search_results
+            if not results:
+                return
+            remaining = len(results) - self.player.current_search_index - 1
+            if remaining > 4:
+                return
+            current_link = self.player.current_link or ""
+            video_id = ""
+            if "watch?v=" in current_link:
+                video_id = current_link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
+            if not video_id:
+                return
+        except (IndexError, AttributeError, TypeError):
+            return
+        self._fetching_recommendations = True
+
+        def _on_recommendations(new_songs):
+            try:
+                def _norm(t):
+                    return " ".join("".join(c for c in (t or "").lower() if c.isalnum() or c.isspace()).split())
+                existing = set()
+                try:
+                    for item in (self.player.search_results or []):
+                        existing.add(_norm(item.get("title", "")))
+                except (AttributeError, TypeError):
+                    pass
+                try:
+                    for title in (self.player.recent_history or {}).keys():
+                        existing.add(_norm(title))
+                except (AttributeError, TypeError):
+                    pass
+                added = 0
+                for song in (new_songs or []):
+                    if added >= 15:
+                        break
+                    title = song.get("title", "")
+                    link = song.get("link", "")
+                    if not title or not link:
+                        continue
+                    if _norm(title) in existing:
+                        continue
+                    existing.add(_norm(title))
+                    try:
+                        self.player.search_results.append({"title": title, "link": link})
+                    except (AttributeError, TypeError):
+                        break
+                    added += 1
+                if added:
+                    print(f"[autoplay] rekomendasi: +{added} lagu baru (daftar kini {len(self.player.search_results)} lagu)")
+            finally:
+                self._fetching_recommendations = False
+
+        self.player.fetch_recommendations(video_id, callback=_on_recommendations)
 
     def on_playback_end(self):
         """Callback function to be called when playback ends."""

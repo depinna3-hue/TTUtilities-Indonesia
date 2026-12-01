@@ -52,6 +52,15 @@ class Player(mpv.MPV):
             'outtmpl': '/tmp/ttutils-audio-%(id)s.%(ext)s',
             **_YDL_COOKIES,
         })
+        # Ekstraktor rekomendasi (Mix YouTube): tanpa noplaylist supaya
+        # playlist Mix bisa diambil utuh, extract_flat supaya cepat (cuma
+        # daftar entri, tanpa info per video).
+        self.recommend_ydl = yt_dlp.YoutubeDL({
+            'quiet': True,
+            'extract_flat': True,
+            'skip_download': True,
+            **_YDL_COOKIES,
+        })
         self._downloaded_file = None
         # Lightweight client used only for searching (flat extraction: no
         # per-video info fetch). youtube-search-python is unmaintained and
@@ -107,6 +116,44 @@ class Player(mpv.MPV):
                 callback(results)
 
         threading.Thread(target=search_thread).start()  # Run search in a new thread
+
+    def fetch_recommendations(self, video_id, callback=None):
+        """Ambil rekomendasi lagu mirip lewat playlist Mix YouTube
+        (RD + video_id) — cara autoplay Rocky/MediaStreamer: daftar lagu
+        terus diisi lagu baru supaya musik tidak pernah habis dan tidak
+        mengulang lagu yang sama. Jalan di thread latar, hasilnya dikirim
+        ke callback sebagai list {"title": ..., "link": ...} (maks 20).
+        Kalau Mix tidak ada / gagal, callback dipanggil dengan list kosong.
+        Jumlah hasilnya memang acak (kadang 15, kadang 10, kadang 7, kadang
+        1) — tergantung lagu apa saja yang dikembalikan YouTube untuk
+        video itu."""
+        def fetch_thread():
+            results = []
+            try:
+                mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+                info = self.recommend_ydl.extract_info(mix_url, download=False)
+                entries = info.get("entries") or []
+                for entry in entries:
+                    if not entry:
+                        continue
+                    if entry.get("_type") in ("channel", "playlist"):
+                        continue
+                    entry_id = entry.get("id", "")
+                    link = (entry.get("webpage_url") or entry.get("url") or
+                            (f"https://www.youtube.com/watch?v={entry_id}" if entry_id else ""))
+                    if not link or "watch?v=" not in link:
+                        continue
+                    title = entry.get("title") or ""
+                    if title:
+                        results.append({"title": title, "link": link})
+                    if len(results) >= 20:
+                        break
+            except Exception as e:
+                print(f"Error fetching recommendations: {e}")
+            if callback:
+                callback(results)
+
+        threading.Thread(target=fetch_thread, daemon=True).start()
 
     def play_stream(self, link):
         """Plays the audio stream using yt_dlp."""
