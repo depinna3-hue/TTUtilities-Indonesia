@@ -17,13 +17,14 @@ class Player(mpv.MPV):
         self.recent_history = {}
         self.end_callback = None
         self.set_output_device()
+        # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
+        # memulai alur device-code interaktif dan macet menunggu kode, jadi
+        # lagu tidak pernah diputar. Ekstraksi tanpa login sudah cukup.
         self.ydl = yt_dlp.YoutubeDL({
             'format': 'bestaudio[ext=m4a]/bestaudio/best', 
             'noplaylist': True,
             'extract-audio': True,
             'audio-format': 'm4a',
-            "username": "oauth2",
-            "password": "''"
         })
         # Lightweight client used only for searching (flat extraction: no
         # per-video info fetch). youtube-search-python is unmaintained and
