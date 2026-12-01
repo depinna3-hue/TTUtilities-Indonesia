@@ -649,6 +649,9 @@ class TTUtilities(TeamTalk):
                 elif first_word == "ap":
                     self.handle_autoplay(textmessage)
                     return
+                elif first_word == "lupakan":
+                    self.handle_forget_autoplay(textmessage)
+                    return
                 elif first_word == "umumkan":
                     self.handle_music_announce(textmessage)
                     return
@@ -842,8 +845,12 @@ class TTUtilities(TeamTalk):
             self.handle_next_track(textmessage)
         elif textmessage.szMessage==ttstr("/b"):
             self.handle_previous_track(textmessage)
-        elif textmessage.szMessage==ttstr("/ap"):
+        elif ttstr(textmessage.szMessage).startswith(ttstr("/ap")) and ttstr(textmessage.szMessage)[3:4] in ("", " "):
+            # /ap, /ap mix, /ap artist, /ap on, /ap off — argumen diurai
+            # di handle_autoplay. "[3:4]" memastikan "/apa" tidak ikut.
             self.handle_autoplay(textmessage)
+        elif textmessage.szMessage==ttstr("/lupakan"):
+            self.handle_forget_autoplay(textmessage)
         elif textmessage.szMessage==ttstr("/umumkan"):
             self.handle_music_announce(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
@@ -1344,7 +1351,7 @@ class TTUtilities(TeamTalk):
             _, link = ttstr(textmessage.szMessage).split(" ", 1)
             self.player.current_link=link
             self.enableVoiceTransmission(True)
-            self.player.play_stream(link)
+            self.player.play_stream(link, by_user=True)
             if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
                 self.privateMessage(textmessage.nFromUserID, f"Memutar dari tautan: {self.player._media_title}")
             elif self.music_announce:
@@ -1377,7 +1384,7 @@ class TTUtilities(TeamTalk):
                     self.player.current_link=first_video_link
                     self.enableVoiceTransmission(True)
                     print(f"[search] play_stream mulai: {first_video_title}")
-                    self.player.play_stream(first_video_link)
+                    self.player.play_stream(first_video_link, by_user=True)
                     print(f"[search] play_stream kembali, kirim Memutar ke PM")
                     # Autoplay: begitu lagu pertama mulai, langsung ambil
                     # rekomendasi lagu mirip di latar supaya habis lagu
@@ -1440,7 +1447,7 @@ class TTUtilities(TeamTalk):
                     self.player.current_link=next_video_link
                     self.player.stop()
                     self.enableVoiceTransmission(True)
-                    self.player.play_stream(next_video_link)
+                    self.player.play_stream(next_video_link, by_user=True)
                     self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_video_title} \U0001f3b5"))
                     self.loading_new_track = False
@@ -1467,7 +1474,7 @@ class TTUtilities(TeamTalk):
                     self.player.current_link=previous_video_link
                     self.player.stop()
                     self.enableVoiceTransmission(True)
-                    self.player.play_stream(previous_video_link)
+                    self.player.play_stream(previous_video_link, by_user=True)
                     self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {previous_video_title} \U0001f3b5"))
                     self.loading_new_track = False
@@ -1594,18 +1601,59 @@ class TTUtilities(TeamTalk):
 
     def handle_autoplay(self, textmessage: TextMessage):
         """Nyalakan/matikan autoplay (/ap). Kalau nyala, begitu satu lagu
-        selesai bot otomatis muter lagu berikutnya dari hasil pencarian."""
+        selesai bot otomatis muter lagu berikutnya yang dipilih picker
+        berskor (seed = lagu terakhir yang dipilih user; mode campur =
+        artis beda gaya sama, mode artis = kebanyakan artis sama).
+        Cara pakai: /ap (nyala/mati), /ap mix (nyala + mode campur),
+        /ap artist (nyala + mode artis), /ap off (mati).
+        Konfirmasi SELALU ke PM pengirim, tidak pernah ke channel."""
         user = self.getUser(textmessage.nFromUserID)
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
+        try:
+            parts = ttstr(textmessage.szMessage).strip().split()
+            arg = parts[1].lower() if len(parts) > 1 else ""
+        except (AttributeError, IndexError, ValueError):
+            arg = ""
+        if arg == "mix":
+            self.player.set_autoplay_mode("mix")
+            self.autoplay = True
+            self.privateMessage(textmessage.nFromUserID, "Autoplay NYALA, mode campur 🎵 Lagu bakal muter terus, artisnya ganti-ganti tapi gayanya sama.")
+            return
+        if arg == "artist":
+            self.player.set_autoplay_mode("artist")
+            self.autoplay = True
+            self.privateMessage(textmessage.nFromUserID, "Autoplay NYALA, mode artis 🎵 Lagu bakal muter terus, kebanyakan dari artis yang sama kayak lagu yang kamu pilih.")
+            return
+        if arg in ("off", "mati"):
+            self.autoplay = False
+            self.privateMessage(textmessage.nFromUserID, "Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
+            return
+        if arg in ("on", "nyala"):
+            self.autoplay = True
+            self.privateMessage(textmessage.nFromUserID, "Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
+            return
+        # Tanpa argumen: toggle seperti dulu.
         self.autoplay = not self.autoplay
         # Konfirmasi autoplay SELALU ke PM pengirim (Emon: "cukup dikirim
         # di pribadi"), tidak pernah ke channel — supaya channel tetap bersih.
         if self.autoplay:
-            self.privateMessage(textmessage.nFromUserID, "Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
+            mode_text = "campur" if self.player.autoplay_mode == "mix" else "artis"
+            self.privateMessage(textmessage.nFromUserID, f"Autoplay NYALA, mode {mode_text} 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
         else:
             self.privateMessage(textmessage.nFromUserID, "Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
+
+    def handle_forget_autoplay(self, textmessage: TextMessage):
+        """Lupakan riwayat autoplay ('lupakan' / /lupakan): kosongkan
+        file riwayat disk 500 lagu supaya lagu-lagu yang sudah diputar
+        boleh diputar lagi oleh autoplay. Konfirmasi ke PM pengirim."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        self.player.autoplay_history.clear()
+        self.privateMessage(textmessage.nFromUserID, "Riwayat autoplay sudah dilupakan 🎵 Lagu-lagu yang sudah diputar boleh diputar lagi.")
 
     def handle_music_announce(self, textmessage: TextMessage):
         """Nyalakan/matikan pengumuman musik di channel (/umumkan).

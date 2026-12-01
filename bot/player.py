@@ -4,7 +4,6 @@ import os
 import re
 import threading
 import time
-from collections import deque
 from bot.config_handler import ConfigHandler
 import yt_dlp
 
@@ -23,22 +22,35 @@ _FILLER_WORDS = {
     "cowo", "cowok", "pria", "wanita", "instrumental", "minus",
 }
 
-# Kata-kata di judul yang menandakan video BUKAN lagu — contoh dari
-# Alpha Music Bot (fungsi _songlike di netfix.py, file apk-extract/
-# assets/netfix.py dari aplikasi Alpha): "full movie, episode, full
-# album, compilation, non-stop, jam-an, podcast, trailer, reaction"
-# + durasi 45-900 detik. Ditambah kata Indonesia: berita, tutorial,
-# vlog, wawancara, dokumenter, ceramah, kompilasi, dll. Dipakai buat
-# menyaring hasil pencarian DAN rekomendasi autoplay supaya video
+# Kata-kata di judul yang menandakan video BUKAN lagu — daftar LENGKAP
+# dari Alpha Music Bot (regex NOT_A_SONG versi Java di dex + media.py):
+# reaction, karaoke, instrumental, cover, tutorial, podcast, live
+# stream, shorts, slowed/reverb/sped up, 8d, nightcore, bass boost,
+# best of, top N, hits 20xx, tiktok mix, dance practice, fancam,
+# parody, review, documentary, full movie, episode, medley, mashup,
+# dan kawan-kawan — ditambah kata Indonesia: berita, tutorial, vlog,
+# wawancara, dokumenter, ceramah, kompilasi, dll. Dipakai buat
+# menyaring hasil pencarian DAN kandidat picker autoplay supaya video
 # berita/tutorial/vlog tidak ikut diputar (bukti: cari "poppy mercury
 # surat undangan" lalu pencet N malah dapat video berita "Mengenang
 # Perjalanan Karier dan Kepergian Cepat Poppy Mercury || Mega Musik
-# Dalam Berita").
+# Dalam Berita"). Catatan: kata "live" saja TIDAK masuk daftar — lagu
+# versi live itu lagu beneran (cuma kena penalti skor di picker);
+# yang ditolak cuma "live stream/livestream".
 _BAD_TITLE_WORDS = re.compile(
-    r"(?i)\b(full\s*movie|episode|full\s*album|kompilasi|compilation|"
-    r"non[\s-]?stop|\d+\s*(hour|hr|jam|menit)s?|podcast|trailer|reaction|"
-    r"berita|news|tutorial|vlog|wawancara|interview|dokumenter|documentary|"
-    r"ceramah|khutbah|pengajian|live\s*streaming)\b"
+    r"(?i)\b(?:reaction|reacts|reacting|karaoke|instrumental|minus\s+one|"
+    r"backing\s+track|tutorial|lesson|chords|how\s+to\s+play|drum\s+cover|"
+    r"guitar\s+cover|piano\s+cover|cover|\d+\s*(?:hours?|hrs?|jam|menit)s?|"
+    r"loop(?:ed)?|non[\s-]?stop|playlist|compilation|kompilasi|full\s+album|"
+    r"album\s+mix|mega\s?mix|medley|mash[\s-]?up|podcast|interview|wawancara|"
+    r"vlog|behind\s+the\s+scenes|making\s+of|teaser|trailer|shorts|slowed|"
+    r"reverb|sped\s+up|speed\s+up|8d|nightcore|bass\s+boost(?:ed)?|best\s+of|"
+    r"greatest\s+hits|top\s+\d+|hits\s+(?:of\s+)?(?:19|20)\d\d|\d+\s+songs|"
+    r"love\s+songs\s+20\d*|tiktok\s+(?:mix|compilation)|dance\s+practice|"
+    r"fancam|fan\s*cam|stage\s+mix|choreography|lyric\s+prank|parody|review|"
+    r"explained|live\s*stream(?:ing)?|24\s*/\s*7|radio\s+24|full\s+concert|"
+    r"full\s+show|documentary|dokumenter|full\s+movie|movie|episode|"
+    r"ep\.?\s*\d+|berita|news|ceramah|khutbah|pengajian)\b"
 )
 
 def _looks_like_song(title, duration=None):
@@ -120,7 +132,908 @@ def _same_song(title_a, title_b):
             return True
         return False
     bigrams_b = set(zip(wb, wb[1:]))
-    return any(pair in bigrams_b for pair in zip(wa, wa[1:]))
+    if any(pair in bigrams_b for pair in zip(wa, wa[1:])):
+        return True
+    # Kunci tambahan (songkeys Alpha + kunci 'w:' Parekoy): kunci huruf
+    # diurutkan sama, kunci kata diurutkan sama, atau semua kata judul
+    # yang lebih pendek ada di judul yang lebih panjang.
+    core_a = _core_key(title_a)
+    core_b = _core_key(title_b)
+    if core_a is not None and core_a == core_b:
+        return True
+    wk_a = _word_key(title_a)
+    wk_b = _word_key(title_b)
+    if wk_a and wk_a == wk_b:
+        return True
+    return _same_song_parts(title_a, title_b)
+
+# ---------------------------------------------------------------------------
+# Pengenal identitas lagu (songkeys) — ditulis ulang dari pelajaran cara
+# kerja Alpha Music Bot (songkeys) dan Parekoy (SongKey): normalisasi
+# agresif, buang nama channel/feat/noise dari judul, kenali artis dari
+# channel yang di-strip, dan bandingkan lagu lewat beberapa kunci
+# sekaligus (kunci inti huruf-diurutkan, kunci kata-diurutkan, judul
+# telanjang, dan part-containment). Dipakai dedup pencarian + picker
+# autoplay. Bukan salinan kode mereka — ditulis ulang dengan kata-kata
+# dan struktur sendiri.
+# ---------------------------------------------------------------------------
+
+def _squash(text):
+    """Huruf kecil, hanya huruf/angka yang dipertahankan."""
+    return "".join(c for c in (text or "").lower() if c.isalnum())
+
+def _script_of(title):
+    """Aksara dominan judul: latin, cyrillic, arabic, cjk, hangul,
+    devanagari, thai, atau other. Dipakai penalti bahasa di picker:
+    lagu yang aksaranya beda dari seed (mis. seed lagu Indonesia lalu
+    calon berbahasa Rusia) kena penalti besar — cara Alpha menjaga
+    'gaya sama' tanpa perlu API genre."""
+    counts = {}
+    for ch in (title or ""):
+        o = ord(ch)
+        if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or 0x00C0 <= o <= 0x024F:
+            name = "latin"
+        elif 0x0400 <= o <= 0x04FF:
+            name = "cyrillic"
+        elif 0x0600 <= o <= 0x06FF:
+            name = "arabic"
+        elif 0x4E00 <= o <= 0x9FFF or 0x3040 <= o <= 0x30FF:
+            name = "cjk"
+        elif 0xAC00 <= o <= 0xD7AF:
+            name = "hangul"
+        elif 0x0900 <= o <= 0x097F:
+            name = "devanagari"
+        elif 0x0E00 <= o <= 0x0E7F:
+            name = "thai"
+        elif ch.isalpha():
+            name = "other"
+        else:
+            continue
+        counts[name] = counts.get(name, 0) + 1
+    if not counts:
+        return "latin"
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+def _core_key(title):
+    """Sidik jari judul: huruf-huruf judul inti yang diurutkan. Tidak
+    peduli urutan kata/huruf — 'surat undangan' dan 'undangan surat'
+    kuncinya sama. None kalau terlalu pendek."""
+    q = _squash(_song_key(title))
+    if len(q) < 3:
+        return None
+    return "".join(sorted(q))
+
+def _artist_from_channel(channel):
+    """Artis dari nama channel: buang akhiran '- Topic', VEVO,
+    Official, Music, TV, Channel, Records, PH berulang kali."""
+    name = (channel or "").strip()
+    if not name:
+        return ""
+    name = re.sub(r"(?i)\s*-\s*topic\s*$", "", name).strip()
+    changed = True
+    while changed:
+        changed = False
+        m = re.search(r"(?i)\s+(vevo|official|music|tv|channel|records|ph)\s*$", name)
+        if m and len(name[:m.start()].strip()) >= 2:
+            name = name[:m.start()].strip()
+            changed = True
+    name = re.sub(r"\([^)]*\)", " ", name)
+    name = "".join(c for c in name.lower() if c.isalnum() or c.isspace())
+    return " ".join(name.split())
+
+def _artist_from_title(title, channel=""):
+    """Artis dari judul (4 tingkat, cara Parekoy): (1) artis channel
+    muncul sebagai kata utuh di judul; (2) pola 'by <artis>' di ujung
+    judul; (3) belahan 'Artis - Judul' kalau salah satu belahannya
+    cocok dengan artis channel; (4) artis channel. Konservatif: kalau
+    tidak yakin, kembalikan artis channel (atau kosong) daripada
+    menebak artis yang salah."""
+    chan_artist = _artist_from_channel(channel or "")
+    norm_title = " ".join(
+        "".join(c for c in (title or "").lower() if c.isalnum() or c.isspace()).split())
+    if chan_artist:
+        if re.search(r"(?<![a-z0-9])" + re.escape(chan_artist) + r"(?![a-z0-9])", norm_title):
+            return chan_artist
+    m = re.search(r"\bby\s+([a-z0-9][a-z0-9 ]*?)\s*$", norm_title)
+    if m and len(m.group(1).split()) <= 4:
+        return m.group(1).strip()
+    for sep in (" - ", "|", " ~ "):
+        if sep in (title or ""):
+            for p in [x.strip() for x in title.split(sep)]:
+                p_norm = " ".join(
+                    "".join(c for c in p.lower() if c.isalnum() or c.isspace()).split())
+                if chan_artist and p_norm == chan_artist:
+                    return chan_artist
+            break
+    return chan_artist
+
+def _same_artist_one(a, b):
+    """Satu pasangan nama artis: sama persis, sama sesudah spasi
+    dihapus, atau yang lebih pendek (>= 4 huruf) terkandung sebagai
+    kata utuh di nama yang lebih panjang ('gisella' di 'putri gisella')."""
+    na = _squash(a)
+    nb = _squash(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if len(na) <= len(nb):
+        short, long_name = a, b
+    else:
+        short, long_name = b, a
+    short_words = "".join(c for c in short.lower() if c.isalnum() or c.isspace()).split()
+    long_words = "".join(c for c in long_name.lower() if c.isalnum() or c.isspace()).split()
+    short_joined = " ".join(short_words)
+    long_joined = " ".join(long_words)
+    if len("".join(short_words)) >= 4 and short_joined:
+        idx = long_joined.find(short_joined)
+        if idx >= 0:
+            before_ok = idx == 0 or long_joined[idx - 1] == " "
+            after_idx = idx + len(short_joined)
+            after_ok = after_idx >= len(long_joined) or long_joined[after_idx] == " "
+            if before_ok and after_ok:
+                return True
+    return False
+
+def _same_artist(a, b):
+    """Apakah dua nama artis itu sama? Mendukung multi-artis 'a|b'
+    (bandingkan semua pasangan)."""
+    if not a or not b:
+        return False
+    if _squash(a) == _squash(b):
+        return True
+    for x in str(a).split("|"):
+        for y in str(b).split("|"):
+            if _same_artist_one(x.strip(), y.strip()):
+                return True
+    return False
+
+def _word_key(title, channel=""):
+    """Kunci kata-diurutkan (cara Parekoy 'w:'): himpunan kata judul
+    inti (+ kata artis dari channel) diurutkan. Tidak peduli urutan
+    kata dan tahan terhadap kata tambahan. Kosong kalau < 2 kata."""
+    words = set(_song_key(title).split())
+    artist = _artist_from_channel(channel or "")
+    if artist:
+        words.update(artist.split())
+    if len(words) < 2:
+        return ""
+    return " ".join(sorted(words))
+
+def _bare(title, channel=""):
+    """Judul telanjang: judul inti tanpa nama channel dan tanpa nama
+    artis featured — supaya 'Surat Undangan - Poppy Mercury' dan
+    'Poppy Mercury - Surat Undangan (Official)' dikenali sebagai lagu
+    yang sama."""
+    t = (title or "").lower()
+    t = re.sub(r"\(?\b(?:feat\.?|ft\.?|featuring)\b[^)\]]*\)?", " ", t)
+    core = _squash(_song_key(t))
+    if not core:
+        return ""
+    chan = _squash(_artist_from_channel(channel or ""))
+    if len(chan) >= 3 and len(core) - len(chan) >= 4 and chan in core:
+        core = core.replace(chan, "", 1)
+    return core
+
+def _same_song_parts(a, b):
+    """Part-containment (cara Alpha same_song): semua kata judul yang
+    part-nya lebih sedikit harus ada di judul yang lebih banyak.
+    Butuh minimal 2 kata di sisi yang lebih sedikit."""
+    wa = _song_key(a).split()
+    wb = _song_key(b).split()
+    if not wa or not wb:
+        return False
+    small, big = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+    if len(small) < 2:
+        return False
+    return all(w in big for w in small)
+
+def _title_has(title, *words):
+    """Apakah judul mengandung salah satu kata itu sebagai kata utuh?"""
+    t = (title or "").lower()
+    return any(
+        re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", t)
+        for w in words)
+
+def _is_cover(title):
+    return _title_has(title, "cover")
+
+def _is_official(title):
+    return _title_has(title, "official")
+
+def _is_lyrics(title):
+    return _title_has(title, "lyric", "lyrics", "lirik")
+
+def _is_live_word(title):
+    return _title_has(title, "live")
+
+def _is_version(title):
+    return _title_has(title, "version", "remix", "acoustic", "unplugged",
+                      "remaster", "remastered", "extended", "radio edit", "edit")
+
+# ---------------------------------------------------------------------------
+# Riwayat autoplay di file disk + picker berskor (ditulis ulang dari
+# pelajaran cara kerja Alpha Music Bot dan Parekoy — bukan salinan kode
+# mereka). Otak pemilih = Alpha: seed = lagu terakhir yang dipilih user;
+# kandidat dari Mix seed + Mix lagu terakhir + radio YouTube Musik +
+# cari artis seed + cari artis tetangga + cari judul mirip; skor = bobot
+# sumber - penalti posisi + penalti/bonus aturan; ambang GOOD = 25.
+# Gerbang mutu = Parekoy: jalur YouTube Musik hanya terima trek resmi
+# (Topic/ATV atau video klip resmi/OMV; UGC ditolak), dan calon dari
+# Mix/pencarian dicek jenis videonya (channel '- Topic' atau kategori
+# 'Music') sebelum diterima.
+# ---------------------------------------------------------------------------
+
+_PICKER_GOOD = 25            # Ambang skor: calon di bawah ini tidak dipilih.
+_PICKER_MAX_HISTORY = 500    # Maks lagu di riwayat disk.
+_PICKER_MIN_SEC = 60         # Durasi minimal lagu (detik).
+_PICKER_MAX_SEC = 600        # Durasi maksimal lagu (detik).
+_PICKER_MIX_GAP = 3          # Artis yang baru diputar: 3 terakhir dilarang keras.
+_PICKER_POOL_MAX = 800       # Maks kandidat di pool.
+_PICKER_TIME_BUDGET = 75     # Maks detik satu pick (supaya tidak gantung).
+_PICKER_MIX_ORDER = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+_PICKER_ARTIST_ORDER = (2, 5, 3, 6, 7, 12, 4, 13, 9, 10, 0, 11, 1, 8)
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+class _DiskHistory:
+    """Riwayat lagu autoplay di file disk (per server — bot ini satu
+    server). Isi: id video + channel + judul, dipisah tab. Lagu yang
+    ada di sini DITOLAK KERAS oleh picker (bukan cuma dihindari).
+    Simpan atomik via file .tmp + ganti (os.replace). Himpunan kunci
+    (id, core, bare, kata) dihitung di muka supaya cek 'sudah diputar'
+    cepat walau riwayat sudah 500 lagu."""
+
+    def __init__(self, path, max_items=_PICKER_MAX_HISTORY):
+        self.path = path
+        self.max_items = max_items
+        self._lock = threading.Lock()
+        self._rows = []  # list (video_id, channel, title), tertua dulu
+        self._load()
+
+    def _row_keys(self, video_id, channel, title):
+        core = _core_key(title) or ""
+        bare = _bare(title, channel)
+        wkey = _word_key(title, channel)
+        words = frozenset(_song_key(title).split())
+        return (video_id or "", core, bare, wkey, words)
+
+    def _rebuild_index(self):
+        self._ids = set()
+        self._cores = set()
+        self._bares = set()
+        self._wkeys = set()
+        self._word_sets = []
+        for vid, chan, title in self._rows:
+            _id, core, bare, wkey, words = self._row_keys(vid, chan, title)
+            if _id:
+                self._ids.add(_id)
+            if core:
+                self._cores.add(core)
+            if bare:
+                self._bares.add(bare)
+            if wkey:
+                self._wkeys.add(wkey)
+            if len(words) >= 2:
+                self._word_sets.append(words)
+
+    def _load(self):
+        try:
+            if not os.path.exists(self.path):
+                self._rebuild_index()
+                return
+            with open(self.path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.rstrip("\n")
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 3:
+                        self._rows.append((parts[0], parts[1], parts[2]))
+                    elif len(parts) == 2:
+                        self._rows.append((parts[0], "", parts[1]))
+            self._rows = self._rows[-self.max_items:]
+        except OSError as e:
+            print(f"[autoplay] riwayat gagal dibaca ({e}); mulai kosong")
+            self._rows = []
+        self._rebuild_index()
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("# Nadia autoplay history (TTUtilities): id\tchannel\ttitle\n")
+                for vid, chan, title in self._rows:
+                    title = (title or "").replace("\t", " ").replace("\n", " ")
+                    f.write(f"{vid}\t{chan}\t{title}\n")
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print(f"[autoplay] riwayat gagal disimpan ({e})")
+
+    def add(self, video_id, title, channel=""):
+        """Tambah lagu ke riwayat (paling baru di belakang; yang
+        tertua dibuang kalau sudah 500)."""
+        if not video_id and not title:
+            return
+        with self._lock:
+            self._rows = [r for r in self._rows
+                          if not (video_id and r[0] == video_id)]
+            self._rows.append((video_id or "", channel or "", title or ""))
+            self._rows = self._rows[-self.max_items:]
+            self._rebuild_index()
+            self._save()
+
+    def contains(self, video_id=None, title=None, channel=None, keys=None):
+        """Apakah lagu ini sudah pernah diputar? Cek id, kunci inti,
+        judul telanjang, kunci kata, dan part-containment. keys =
+        kunci yang sudah dihitung sebelumnya (id, core, bare, wkey,
+        words) supaya tidak dihitung ulang di jalur panas picker."""
+        with self._lock:
+            if video_id and video_id in self._ids:
+                return True
+            if not title:
+                return False
+            if keys is None:
+                _id, core, bare, wkey, words = self._row_keys(
+                    video_id, channel, title)
+            else:
+                _id, core, bare, wkey, words = keys
+            if core and core in self._cores:
+                return True
+            if bare and bare in self._bares:
+                return True
+            if wkey and wkey in self._wkeys:
+                return True
+            if len(words) >= 2:
+                for stored in self._word_sets:
+                    if words <= stored or stored <= words:
+                        return True
+            return False
+
+    def clear(self):
+        """Lupakan semua lagu yang sudah diputar (perintah 'lupakan')."""
+        with self._lock:
+            self._rows = []
+            self._rebuild_index()
+            self._save()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._rows)
+
+
+class _Cand:
+    """Satu kandidat lagu di pool picker. Kunci identitas (core/bare/
+    wkey/words) dihitung sekali saat kandidat dibuat, supaya _score
+    tidak menghitung ulang regex di tiap putaran _best."""
+    __slots__ = ("video_id", "title", "channel", "artist", "duration",
+                 "live", "was_live", "video_type", "from_ytm", "found",
+                 "core", "bare", "wkey", "words")
+
+    def __init__(self, video_id, title, channel="", artist="",
+                 duration=None, live=False, was_live=False,
+                 video_type=None, from_ytm=False):
+        self.video_id = video_id
+        self.title = title
+        self.channel = channel
+        self.artist = artist
+        self.duration = duration
+        self.live = live
+        self.was_live = was_live
+        self.video_type = video_type
+        self.from_ytm = from_ytm
+        self.found = {}  # sumber -> nilai terbaik (bobot - penalti posisi)
+        self.core = _core_key(title) or ""
+        self.bare = _bare(title, channel)
+        self.wkey = _word_key(title, channel)
+        self.words = frozenset(_song_key(title).split())
+
+    def base(self):
+        """Skor dasar = nilai sumber terbaik + 3 per sumber tambahan
+        (maks 9). Lagu yang muncul di BANYAK sumber sekaligus naik."""
+        if not self.found:
+            return -100
+        return max(self.found.values()) + min(9, 3 * (len(self.found) - 1))
+
+
+class _ScoredPicker:
+    """Pemilih lagu autoplay berskor (cara Alpha, ditulis ulang).
+    fetcher(kind, target, count) -> list baris dict {id, title,
+    duration, channel, artist, live, live_status, video_type,
+    from_ytm}. kind: 'mix' (URL Mix), 'search' (ytsearchN:...),
+    'radio' (videoId buat radio ytmusicapi)."""
+
+    def __init__(self, fetcher, history, mode="mix"):
+        self._fetch = fetcher
+        self.history = history
+        self.mode = mode if mode in ("mix", "artist") else "mix"
+        self.seed = None  # dict {id, title, channel, artist}
+        self._pool = {}
+        self._fetched = set()
+        self._fetched_mixes = set()
+        self._played_since_seed = []  # list dict {id, title, artist}, max 30
+        self._best_unfetched = []
+        self._ranked = []  # list (skor, alasan, _Cand) sesudah _best terakhir
+        self._artist_cache = {}
+        self._lock = threading.RLock()
+
+    # -- seed & riwayat main ------------------------------------------------
+    def set_seed(self, track):
+        """Ganti seed (lagu terakhir yang dipilih user). Kalau seed
+        baru, pool + yang sudah di-fetch + yang sudah diputar sejak
+        seed dikosongkan."""
+        if not track or not track.get("title"):
+            return
+        with self._lock:
+            if (self.seed and track.get("id") == self.seed.get("id")
+                    and _same_song(track.get("title", ""), self.seed.get("title", ""))):
+                return
+            self.seed = dict(track)
+            self._pool = {}
+            self._fetched = set()
+            self._fetched_mixes = set()
+            self._played_since_seed = []
+            self._best_unfetched = []
+            self._ranked = []
+
+    def on_played(self, track, by_user):
+        """Dipanggil tiap lagu mulai diputar: selalu masuk riwayat
+        disk; kalau dipilih user, jadi seed baru; kalau lagu autoplay,
+        masuk depan daftar 'diputar sejak seed' (maks 30)."""
+        if not track:
+            return
+        with self._lock:
+            self.history.add(track.get("id", ""), track.get("title", ""),
+                             track.get("channel", ""))
+            if by_user:
+                self.set_seed(track)
+            else:
+                vid = track.get("id", "")
+                self._played_since_seed = [
+                    t for t in self._played_since_seed if t.get("id") != vid]
+                self._played_since_seed.insert(0, dict(track))
+                self._played_since_seed = self._played_since_seed[:30]
+
+    # -- ambil kandidat ------------------------------------------------------
+    def _fetch_step(self, kind, target, count, src, weight, per_pos):
+        """Ambil satu sumber kandidat; lewati target yang sudah pernah
+        di-fetch. Kembalikan True kalau ada baris baru."""
+        if not target or target in self._fetched:
+            return False
+        self._fetched.add(target)
+        try:
+            rows = self._fetch(kind, target, count) or []
+        except Exception as e:
+            print(f"[autoplay] fetch {kind} gagal ({e})")
+            return False
+        added = False
+        for pos, row in enumerate(rows):
+            if not row or not row.get("id"):
+                continue
+            vid = row["id"]
+            cand = self._pool.get(vid)
+            if cand is None:
+                if len(self._pool) >= _PICKER_POOL_MAX:
+                    continue
+                cand = _Cand(
+                    vid, row.get("title") or "",
+                    channel=row.get("channel") or "",
+                    artist=row.get("artist") or "",
+                    duration=row.get("duration"),
+                    live=bool(row.get("live")),
+                    was_live=(row.get("live_status") == "was_live"),
+                    video_type=row.get("video_type"),
+                    from_ytm=bool(row.get("from_ytm")))
+                self._pool[vid] = cand
+            value = weight - per_pos * pos
+            if value > cand.found.get(src, -1000):
+                cand.found[src] = value
+            added = True
+            if (self.seed and not self.seed.get("channel")
+                    and vid == self.seed.get("id") and cand.channel):
+                self.seed["channel"] = cand.channel
+        return added
+
+    def _seed_artist_names(self):
+        """Nama-nama artis seed (dari metadata + channel + judul)."""
+        names = []
+        if not self.seed:
+            return names
+        for raw in (self.seed.get("artist") or "",
+                    _artist_from_channel(self.seed.get("channel") or ""),
+                    _artist_from_title(self.seed.get("title", ""),
+                                       self.seed.get("channel") or "")):
+            for part in str(raw or "").split("|"):
+                p = part.strip().lower()
+                if p and p not in names:
+                    names.append(p)
+        return names
+
+    def _cand_artist(self, cand):
+        """Artis kandidat: dari metadata, kalau kosong dari judul/channel."""
+        if cand.artist:
+            return cand.artist.strip().lower()
+        return _artist_from_title(cand.title, cand.channel)
+
+    def _neighbors(self, artist_cache):
+        """Artis tetangga: artis yang paling sering muncul di pool
+        selain artis seed (maks 5)."""
+        seed_names = self._seed_artist_names()
+        counts = {}
+        order = []
+        for vid, cand in self._pool.items():
+            art = artist_cache.get(vid, "")
+            if not art:
+                continue
+            if any(_same_artist(art, s) for s in seed_names):
+                continue
+            if art not in counts:
+                counts[art] = 0
+                order.append(art)
+            counts[art] += 1
+        order.sort(key=lambda a: -counts[a])
+        return order[:5]
+
+    @staticmethod
+    def _track_keys(title, channel):
+        """Kunci identitas satu lagu: (core, bare, wkey, words)."""
+        return (_core_key(title) or "", _bare(title, channel),
+                _word_key(title, channel),
+                frozenset(_song_key(title).split()))
+
+    @staticmethod
+    def _keys_match(a, b):
+        """Apakah dua kunci lagu itu lagu yang sama? core sama, bare
+        sama, wkey sama, atau kata-katanya saling tercakup (salah satu
+        >= 2 kata dan tercakup di yang lain)."""
+        if a[0] and a[0] == b[0]:
+            return True
+        if a[1] and a[1] == b[1]:
+            return True
+        if a[2] and a[2] == b[2]:
+            return True
+        if len(a[3]) >= 2 and len(b[3]) >= 2 and (a[3] <= b[3] or b[3] <= a[3]):
+            return True
+        return False
+
+    def _context(self, last, artist_cache):
+        seed_names = self._seed_artist_names()
+        recent_artists = []
+        recent_primary = []
+        for t in self._played_since_seed:
+            art = (t.get("artist") or _artist_from_title(
+                t.get("title", ""), t.get("channel") or "")).strip().lower()
+            if art and art not in recent_artists:
+                recent_artists.append(art)
+            primary = (art.split("|")[0].strip() if art else "")
+            if primary:
+                recent_primary.append(primary)
+        recent_seed = 0
+        for art in recent_artists:
+            if any(_same_artist(art, s) for s in seed_names):
+                recent_seed += 1
+        # CATATAN: artis lagu TERAKHIR (last) sengaja TIDAK dimasukkan
+        # ke recent_artists — last itu seed-nya sendiri (baru dipilih
+        # user, played_since_seed masih kosong) atau lagu autoplay yang
+        # SUDAH ada di played_since_seed. Kalau artis last ikut
+        # dihitung, seed_artist_recent jadi selalu True dan semua calon
+        # artis seed ditolak keras di relax 0 — mode artist jadi tidak
+        # pernah memilih artis seed.
+        return {
+            "seed_names": seed_names,
+            "seed_scripts": {_script_of(self.seed.get("title", ""))} if self.seed else set(),
+            "seed_is_cover": _is_cover(self.seed.get("title", "")) if self.seed else False,
+            "seed_is_version": _is_version(self.seed.get("title", "")) if self.seed else False,
+            "seed_is_live": _is_live_word(self.seed.get("title", "")) if self.seed else False,
+            "seed_keys": self._track_keys(self.seed.get("title", ""),
+                                          self.seed.get("channel", "")) if self.seed else ("", "", "", frozenset()),
+            "last_keys": self._track_keys((last or {}).get("title", ""),
+                                          (last or {}).get("channel", "")),
+            "recent_artists": recent_artists,
+            "recent_primary": recent_primary,
+            "recent_seed_artist": recent_seed,
+            "seed_artist_recent": recent_seed > 0,
+            "neighbors": self._neighbors(artist_cache),
+        }
+
+    # -- skor -----------------------------------------------------------------
+    def _score(self, cand, ctx, last, relax, artist_cache):
+        """Skor satu kandidat. Kembalikan (skor, alasan) atau None
+        kalau kandidat ditolak keras."""
+        title = cand.title or ""
+        if not title:
+            return None
+        seed_id = (self.seed or {}).get("id", "")
+        last_id = (last or {}).get("id", "")
+        # Penolakan keras.
+        if cand.video_id == seed_id or (last_id and cand.video_id == last_id):
+            return None
+        # Lagu yang SAMA dengan seed / lagu terakhir (dari pengunggah
+        # lain) — bukan cuma id yang sama. Pertahanan lapis kedua
+        # sesudah riwayat: seed/last belum tentu sempat masuk riwayat
+        # (mis. seed dipasang dari lagu yang sedang jalan).
+        cand_keys = (cand.video_id, cand.core, cand.bare, cand.wkey, cand.words)
+        if self._keys_match(cand_keys[1:], ctx["seed_keys"]):
+            return None
+        if last and self._keys_match(cand_keys[1:], ctx["last_keys"]):
+            return None
+        if cand.live:
+            return None
+        dur = cand.duration
+        if dur is not None:
+            try:
+                dur = float(dur)
+            except (TypeError, ValueError):
+                dur = None
+        if dur is not None and (dur < _PICKER_MIN_SEC or dur > _PICKER_MAX_SEC):
+            return None
+        if not _looks_like_song(title, dur):
+            return None
+        if _is_cover(title) and not ctx["seed_is_cover"]:
+            return None
+        # Trek radio YouTube Musik yang BUKAN lagu resmi (UGC: upload
+        # pengguna — di sinilah video berita/vlog bersembunyi) ditolak.
+        if cand.video_type == "MUSIC_VIDEO_TYPE_UGC":
+            return None
+        if self.history.contains(cand.video_id, title, cand.channel,
+                                 keys=cand_keys):
+            return None
+
+        score = cand.base()
+        reasons = []
+        best_src = max(cand.found.items(), key=lambda kv: kv[1])[0] if cand.found else "?"
+        reasons.append(best_src)
+        art = artist_cache.get(cand.video_id, "")
+        is_seed_artist = any(_same_artist(art, s) for s in ctx["seed_names"]) if art else False
+        is_neighbor = any(_same_artist(art, n) for n in ctx["neighbors"]) if art else False
+
+        if art and is_seed_artist:
+            if ctx["seed_artist_recent"] and relax < 1:
+                return None
+            if ctx["seed_artist_recent"]:
+                score -= 20
+                reasons.append("seed artist baru diputar -20")
+            if self.mode == "mix":
+                score += 10
+                reasons.append("same artist +10")
+            else:
+                n = ctx["recent_seed_artist"]
+                bonus = 15 if n >= 4 else (25 if n >= 3 else 35)
+                score += bonus
+                reasons.append(f"same artist +{bonus}")
+        elif art:
+            # Artis yang baru diputar: makin baru makin besar penaltinya.
+            k = None
+            for i, ra in enumerate(ctx["recent_artists"]):
+                if _same_artist(art, ra):
+                    k = i
+                    break
+            if k is not None:
+                if self.mode == "mix":
+                    if k == 0 and relax < 2:
+                        return None
+                    if k == 0:
+                        score -= 60
+                        reasons.append("artis baru diputar -60")
+                    elif k < _PICKER_MIX_GAP and relax < 1:
+                        return None
+                    elif k < _PICKER_MIX_GAP:
+                        score -= 25
+                        reasons.append("artis baru diputar -25")
+                    elif k < 6:
+                        score -= 14
+                        reasons.append("artis baru diputar -14")
+                    else:
+                        score -= 8
+                        reasons.append("artis baru diputar -8")
+            if is_neighbor:
+                bonus = 18 if self.mode == "mix" else 12
+                score += bonus
+                reasons.append(f"similar artist +{bonus}")
+            else:
+                reasons.append("related")
+        # Bahasa beda dari seed (kecuali artis seed sendiri): -35.
+        if not is_seed_artist:
+            cand_script = _script_of(title)
+            if cand_script not in ctx["seed_scripts"]:
+                score -= 35
+                reasons.append("other language -35")
+        if _is_official(title):
+            score += 8
+            reasons.append("official +8")
+        chan_art = _artist_from_channel(cand.channel)
+        if chan_art and _title_has(title, chan_art):
+            score += 8
+            reasons.append("channel artist +8")
+        if _is_lyrics(title):
+            score -= 4
+            reasons.append("lyrics -4")
+        if _is_live_word(title):
+            score -= 14 if ctx["seed_is_live"] else 20
+            reasons.append("live -14" if ctx["seed_is_live"] else "live -20")
+        if cand.was_live:
+            score -= 15
+            reasons.append("was_live -15")
+        if _is_version(title) and not ctx["seed_is_version"]:
+            score -= 8
+            reasons.append("version -8")
+        if dur is not None:
+            if dur < 90:
+                score -= 10
+                reasons.append("durasi <90 -10")
+            elif dur > 540:
+                score -= 6
+                reasons.append("durasi >540 -6")
+            elif dur > 420:
+                score -= 4
+                reasons.append("durasi >420 -4")
+        if self.mode == "artist" and art:
+            primary = art.split("|")[0].strip()
+            run = 0
+            for p in ctx["recent_primary"]:
+                if _same_artist(p, primary):
+                    run += 1
+                else:
+                    break
+            in5 = sum(1 for p in ctx["recent_primary"][:5]
+                      if _same_artist(p, primary))
+            if run >= 2:
+                score -= 14
+                reasons.append("run -14")
+            elif run >= 1:
+                score -= 6
+                reasons.append("run -6")
+            if in5 >= 3:
+                score -= 10
+                reasons.append("in5 -10")
+        return (score, ", ".join(reasons))
+
+    def _best(self, last, relax):
+        """Kandidat terbaik yang skornya >= GOOD. Simpan juga daftar
+        peringkat (buat gerbang Topic + langkah Mix berikutnya)."""
+        artist_cache = {vid: self._cand_artist(c) for vid, c in self._pool.items()}
+        self._artist_cache = artist_cache
+        ctx = self._context(last, artist_cache)
+        scored = []
+        for cand in self._pool.values():
+            res = self._score(cand, ctx, last, relax, artist_cache)
+            if res is not None:
+                scored.append((res[0], res[1], cand))
+        scored.sort(key=lambda t: -t[0])
+        self._ranked = [(s, w, c) for s, w, c in scored]
+        # 3 kandidat terbaik yang Mix-nya belum di-fetch (buat langkah
+        # Mix berikutnya).
+        self._best_unfetched = [c.video_id for _s, _w, c in scored
+                                if c.video_id not in self._fetched_mixes][:3]
+        if scored and scored[0][0] >= _PICKER_GOOD:
+            s, why, cand = scored[0]
+            return {"id": cand.video_id, "title": cand.title,
+                    "channel": cand.channel, "artist": artist_cache.get(cand.video_id, ""),
+                    "duration": cand.duration, "score": s, "why": why,
+                    "video_type": cand.video_type, "from_ytm": cand.from_ytm}
+        return None
+
+    # -- langkah pencarian -----------------------------------------------------
+    def _run_step(self, step, last):
+        """Satu langkah pencarian (nomor langkah sesuai urutan Alpha).
+        Kembalikan True kalau ada baris baru yang di-fetch."""
+        seed = self.seed or {}
+        seed_id = seed.get("id", "")
+        seed_title = seed.get("title", "")
+        seed_names = self._seed_artist_names()
+        seed_artist = seed_names[0] if seed_names else ""
+        # Judul seed bersih (tanpa kata pengisi) buat pencarian judul.
+        seed_title_clean = _song_key(seed_title)
+        neighbors = self._neighbors(
+            {vid: self._cand_artist(c) for vid, c in self._pool.items()})
+        if step in (0, 1):
+            if not seed_artist:
+                return False
+            q = seed_artist + (" songs" if step == 1 else "")
+            return self._fetch_step("search", f"ytsearch20:{q}", 20,
+                                    "artist search", 22, 0.3)
+        if step in (2, 3, 4):
+            idx = step - 2
+            if idx < len(self._played_since_seed):
+                pid = self._played_since_seed[idx].get("id", "")
+                if pid and pid not in self._fetched_mixes:
+                    self._fetched_mixes.add(pid)
+                    return self._fetch_step(
+                        "mix", f"https://www.youtube.com/watch?v={pid}&list=RD{pid}",
+                        25, "Mix", 16, 0.25)
+            return False
+        if step in (5, 6, 7):
+            idx = step - 5
+            if idx < len(neighbors):
+                return self._fetch_step(
+                    "search", f"ytsearch15:{neighbors[idx]}", 15,
+                    "similar artist", 12, 0.3)
+            return False
+        if step == 8:
+            if not seed_artist:
+                return False
+            return self._fetch_step(
+                "search", f"ytsearch40:{seed_artist} songs", 40,
+                "artist search", 20, 0.2)
+        if step in (9, 10):
+            idx = step - 9
+            if idx < len(self._best_unfetched):
+                bid = self._best_unfetched[idx]
+                if bid not in self._fetched_mixes:
+                    self._fetched_mixes.add(bid)
+                    return self._fetch_step(
+                        "mix", f"https://www.youtube.com/watch?v={bid}&list=RD{bid}",
+                        25, "Mix", 12, 0.25)
+            return False
+        if step == 11:
+            q = (seed_title_clean + " similar songs") if seed_title_clean else ""
+            if not q:
+                return False
+            return self._fetch_step("search", f"ytsearch30:{q}", 30,
+                                    "title search", 10, 0.2)
+        if step in (12, 13):
+            idx = step - 12
+            if idx < len(self._best_unfetched):
+                bid = self._best_unfetched[idx]
+                if bid not in self._fetched_mixes:
+                    self._fetched_mixes.add(bid)
+                    return self._fetch_step(
+                        "mix", f"https://www.youtube.com/watch?v={bid}&list=RD{bid}",
+                        25, "similar artist", 12, 0.25)
+            return False
+        return False
+
+    # -- pick ------------------------------------------------------------------
+    def pick(self, last):
+        """Pilih SATU lagu berikutnya. Kembalikan dict pick atau None
+        kalau tidak ada kandidat yang lolos ambang GOOD."""
+        with self._lock:
+            if last and not self.seed:
+                self.set_seed(last)
+            if not self.seed:
+                return None
+            deadline = time.time() + _PICKER_TIME_BUDGET
+            seed_id = self.seed.get("id", "")
+            seed_title = self.seed.get("title", "")
+            # Sumber 0: radio YouTube Musik (ytmusicapi) buat seed.
+            if seed_id and _YT_ID_RE.match(seed_id):
+                self._fetch_step("radio", seed_id, 25, "radio", 20, 0.2)
+            # Sumber 1: Mix seed (50) atau cari judul seed (20).
+            if seed_id and _YT_ID_RE.match(seed_id):
+                self._fetch_step(
+                    "mix", f"https://music.youtube.com/watch?v={seed_id}&list=RDAMVM{seed_id}",
+                    50, "seed Mix", 30, 0.3)
+                self._fetched_mixes.add(seed_id)
+            elif seed_title and _song_key(seed_title):
+                self._fetch_step("search", f"ytsearch20:{_song_key(seed_title)}",
+                                 20, "title search", 18, 0.4)
+            # Sumber 2: Mix lagu terakhir (25).
+            last_id = (last or {}).get("id", "")
+            if last_id and last_id != seed_id and _YT_ID_RE.match(last_id):
+                self._fetch_step(
+                    "mix", f"https://www.youtube.com/watch?v={last_id}&list=RD{last_id}",
+                    25, "Mix", 16, 0.25)
+                self._fetched_mixes.add(last_id)
+            best = self._best(last, relax=0)
+            if best:
+                return best
+            order = _PICKER_MIX_ORDER if self.mode == "mix" else _PICKER_ARTIST_ORDER
+            for step in order:
+                if time.time() > deadline:
+                    print("[autoplay] pick: batas waktu habis, berhenti di langkah "
+                          f"{step}")
+                    break
+                if self._run_step(step, last):
+                    best = self._best(last, relax=0)
+                    if best:
+                        return best
+            # Pelonggaran terakhir: coba lagi dengan relax 1 lalu 2
+            # (artis yang baru diputar boleh lagi, dengan penalti).
+            for relax in (1, 2):
+                best = self._best(last, relax=relax)
+                if best:
+                    return best
+            return None
+
 
 # Cookies YouTube (file cookies.txt di root proyek, TIDAK ikut ke GitHub).
 # Tanpa cookies, YouTube memblokir ekstraksi stream dari IP Railway dengan
@@ -141,10 +1054,21 @@ class Player(mpv.MPV):
         self.search_results = {}
         self.current_search_index = 0
         self.recent_history = {}
-        # Riwayat videoId lagu yang sudah diputar (maks 50) — dipakai
-        # validasi rekomendasi autoplay supaya lagu yang sama tidak
-        # diputar berulang-ulang.
-        self._played_video_ids = deque(maxlen=50)
+        # Riwayat autoplay di FILE DISK (maks 500 lagu, per server) +
+        # picker berskor (cara Alpha) + gerbang Topic (cara Parekoy).
+        # File riwayat: autoplay_history.txt di root proyek (data jalan,
+        # TIDAK ikut ke GitHub); mode: autoplay_mode.txt (mix/artist).
+        # File-file ini mulai kosong tiap deploy bersih Railway (FS
+        # ephemeral) — riwayat terisi lagi sendiri dari lagu yang diputar.
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.autoplay_history = _DiskHistory(
+            os.path.join(_root, "autoplay_history.txt"))
+        self._picker = _ScoredPicker(
+            fetcher=self._picker_fetch, history=self.autoplay_history,
+            mode=self._read_autoplay_mode())
+        self._current_track = None  # dict {id, title, channel, artist}
+        self._autoplay_fails = 0    # gagal pick berturut-turut (maks 3 lalu diam)
+        self._topic_cache = {}      # video_id -> True/False/None (gerbang Topic)
         self.end_callback = None
         self.set_output_device()
         # Tanpa login OAuth2: plugin yt-dlp-youtube-oauth2 (username "oauth2")
@@ -174,11 +1098,25 @@ class Player(mpv.MPV):
         })
         # Ekstraktor rekomendasi (Mix YouTube): tanpa noplaylist supaya
         # playlist Mix bisa diambil utuh, extract_flat supaya cepat (cuma
-        # daftar entri, tanpa info per video).
+        # daftar entri, tanpa info per video). socket_timeout 15 detik
+        # supaya satu panggilan YouTube yang macet tidak menggantung
+        # picker autoplay.
         self.recommend_ydl = yt_dlp.YoutubeDL({
             'quiet': True,
             'extract_flat': True,
             'skip_download': True,
+            'socket_timeout': 15,
+            **_YDL_COOKIES,
+        })
+        # Ekstraktor verifikasi gerbang Topic: info LENGKAP satu video
+        # (uploader/channel + kategori) — dipakai buat mengecek apakah
+        # calon lagu dari Mix/pencarian itu beneran lagu (channel
+        # '- Topic' atau kategori 'Music'), bukan video berita/polisi.
+        self._verify_ydl = yt_dlp.YoutubeDL({
+            'quiet': True,
+            'noplaylist': True,
+            'skip_download': True,
+            'socket_timeout': 15,
             **_YDL_COOKIES,
         })
         self._downloaded_file = None
@@ -190,8 +1128,43 @@ class Player(mpv.MPV):
             'noplaylist': True,
             'extract_flat': True,
             'skip_download': True,
+            'socket_timeout': 15,
             **_YDL_COOKIES,
         })
+
+    def _read_autoplay_mode(self):
+        """Baca mode autoplay tersimpan (mix/artist). Bawaan mix."""
+        try:
+            _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            with open(os.path.join(_root, "autoplay_mode.txt"),
+                      "r", encoding="utf-8") as f:
+                mode = f.read().strip().lower()
+            if mode in ("mix", "artist"):
+                return mode
+        except OSError:
+            pass
+        return "mix"
+
+    @property
+    def autoplay_mode(self):
+        """Mode picker saat ini: 'mix' (artis beda, gaya sama) atau
+        'artist' (kebanyakan artis sama)."""
+        return self._picker.mode
+
+    def set_autoplay_mode(self, mode):
+        """Ganti mode picker + simpan ke file (selamat dari restart)."""
+        mode = (mode or "").strip().lower()
+        if mode not in ("mix", "artist"):
+            return False
+        self._picker.mode = mode
+        try:
+            _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            with open(os.path.join(_root, "autoplay_mode.txt"),
+                      "w", encoding="utf-8") as f:
+                f.write(mode + "\n")
+        except OSError as e:
+            print(f"[autoplay] mode gagal disimpan ({e})")
+        return True
 
     def search_youtube(self, query, callback=None):
         """Searches YouTube in a separate thread (via yt-dlp ytsearch)."""
@@ -302,84 +1275,260 @@ class Player(mpv.MPV):
 
         threading.Thread(target=search_thread).start()  # Run search in a new thread
 
+    # -- autoplay gabungan: picker berskor (Alpha) + gerbang Topic (Parekoy) --
     def fetch_recommendations(self, video_id, callback=None):
-        """Ambil rekomendasi lagu mirip untuk autoplay — cara autoplay
-        Rocky/MediaStreamer: daftar lagu terus diisi lagu baru supaya
-        musik tidak pernah habis dan tidak mengulang lagu yang sama.
-        Jalan di thread latar, hasilnya dikirim ke callback sebagai
-        list {"title": ..., "link": ...} (maks 15).
-        CARA BARU (riset internet 1 Des 2026): pakai library ytmusicapi
-        (YouTube Music radio: get_watch_playlist(videoId, radio=True))
-        buat MILIH lagu berikutnya satu per satu, lalu tiap calon
-        Divalidasi dulu — harus ada artisnya, durasi 60-600 detik,
-        belum pernah diputar, dan artisnya dirotasi supaya ganti-ganti.
-        Baru lagu yang lolos yang masuk daftar. Jangan pernah putar
-        playlist Mix langsung: Mix YouTube biasa (RD) pool-nya semua
-        video YouTube (bisa kecampur vlog/tutorial/video polisi), dan
-        Mix YouTube Musik (RDAMVM) pun tidak ada jaminan 100% lagu.
-        Kalau ytmusicapi gagal / tidak ada lagu yang lolos, jatuh ke
-        cara lama (Mix yt-dlp RDAMVM lalu RD) supaya autoplay tetap
-        dapat lagu baru. Jumlah hasilnya memang acak — tergantung lagu
-        apa saja yang dikembalikan YouTube untuk video itu."""
+        """Ambil SATU lagu berikutnya buat autoplay (picker berskor).
+        Jalan di thread latar; hasilnya dikirim ke callback sebagai
+        list 1 lagu {"title": ..., "link": ...} (atau list kosong kalau
+        gagal). Cara kerja: picker berskor (seed = lagu terakhir yang
+        dipilih user; kandidat dari radio YTM + Mix seed + Mix lagu
+        terakhir + cari artis/tetangga/judul; skor >= 25 menang) lalu
+        gerbang Topic (calon dari jalur YouTube Musik harus trek resmi;
+        calon Mix/pencarian dicek jenis videonya). Kalau picker tidak
+        menemukan apa pun, tangga fallback: Mix RDAMVM -> Mix RD ->
+        cari judul seed. Kalau gagal 3x berturut-turut, autoplay diam
+        sampai ada permintaan baru (cara Parekoy: 'failed 3 times in a
+        row; waiting for the next request')."""
         def fetch_thread():
             results = []
             try:
-                results = self._fetch_radio_ytmusic(video_id)
-            except Exception as ytm_err:
-                print(f"[autoplay] ytmusicapi gagal ({ytm_err}); fallback ke Mix yt-dlp")
-                results = []
-            if not results:
-                results = self._fetch_mix_ytdlp(video_id)
+                if self._autoplay_fails >= 3:
+                    print("[autoplay] sudah gagal 3x berturut-turut; "
+                          "menunggu permintaan baru (lupakan/minta lagu)")
+                else:
+                    pick = self._run_scored_pick(video_id)
+                    if pick:
+                        self._autoplay_fails = 0
+                        print(f"[autoplay] picked \"{pick['title']}\" "
+                              f"(score {pick['score']:.0f}, {pick['why']})")
+                        results = [{"title": pick["title"],
+                                    "link": pick["link"]}]
+                    else:
+                        self._autoplay_fails += 1
+                        print(f"[autoplay] pick gagal "
+                              f"({self._autoplay_fails}/3)")
+            except Exception as e:
+                print(f"[autoplay] fetch_recommendations gagal ({e})")
+                self._autoplay_fails += 1
             if callback:
                 callback(results)
 
         threading.Thread(target=fetch_thread, daemon=True).start()
 
-    def _fetch_radio_ytmusic(self, video_id):
-        """Radio YouTube Musik via ytmusicapi: ambil daftar lagu mirip
-        untuk satu lagu, validasi tiap calon, kembalikan maks 15 lagu
-        yang lolos (artis dirotasi supaya ganti-ganti). List kosong
-        kalau ytmusicapi tidak terpasang / gagal / tidak ada yang lolos."""
+    def _pick_dict(self, cand, score, why):
+        """Bangun dict pick dari satu kandidat pool (dipakai gerbang
+        Topic kalau calon terbaik ditolak tapi calon berikut lolos)."""
+        return {"id": cand.video_id, "title": cand.title,
+                "channel": cand.channel,
+                "artist": self._picker._artist_cache.get(cand.video_id, ""),
+                "duration": cand.duration, "score": score, "why": why,
+                "video_type": cand.video_type, "from_ytm": cand.from_ytm}
+
+    def _run_scored_pick(self, video_id):
+        """Satu pick lengkap: picker berskor -> gerbang Topic ->
+        fallback. Kembalikan dict {title, link, score, why} atau None."""
+        last = self._current_track
+        if not last and video_id:
+            last = {"id": video_id, "title": "", "channel": "", "artist": ""}
+        pick = self._picker.pick(last)
+        if pick:
+            # Gerbang Topic: coba calon-calon terbaik berurutan (maks 4,
+            # skor minimal 15). Calon radio yang videoType-nya ATV/OMV
+            # sudah lolos dari sananya; calon lain dicek jenis videonya
+            # (channel '- Topic' atau kategori 'Music'). Kalau calon
+            # terbaik ditolak tapi calon berikut lolos, yang berikut
+            # yang dipakai — bukan yang terbaik.
+            chosen = None
+            for score, why, cand in self._picker._ranked[:4]:
+                if score < 15:
+                    continue
+                if cand.from_ytm and cand.video_type in (
+                        "MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OMV"):
+                    chosen = self._pick_dict(cand, score, why)
+                    break
+                verdict = self._verify_topic(cand.video_id)
+                if verdict is True:
+                    chosen = self._pick_dict(cand, score, why)
+                    break
+                if verdict is None:
+                    # Tidak bisa dicek (YouTube error) — terima apa
+                    # adanya (fail-open) supaya autoplay tidak mati
+                    # gara-gara gangguan sesaat.
+                    print(f"[autoplay] gerbang Topic tidak bisa cek "
+                          f"{cand.video_id}; terima apa adanya")
+                    chosen = self._pick_dict(cand, score, why)
+                    break
+                print(f"[autoplay] gerbang Topic menolak: {cand.title} "
+                      f"[{cand.channel}] (bukan lagu)")
+            if chosen is None:
+                # Semua calon ditolak gerbang — pakai pick terbaik apa
+                # adanya (sudah lolos filter judul) supaya musik tidak
+                # berhenti.
+                print("[autoplay] semua calon ditolak gerbang Topic; "
+                      "pakai pick terbaik (lolos filter judul)")
+                chosen = pick
+            chosen["link"] = (f"https://www.youtube.com/watch?v={chosen['id']}"
+                              if chosen.get("id") else "")
+            return chosen
+        # Tangga fallback (cara Parekoy): Mix RDAMVM -> Mix RD -> cari
+        # judul seed; ambil yang pertama lolos filter judul + riwayat.
+        return self._fallback_pick(last)
+
+    def _fallback_pick(self, last):
+        """Tangga fallback kalau picker berskor tidak menemukan apa
+        pun: Mix YouTube Musik, lalu Mix biasa, lalu cari judul seed.
+        Kembalikan dict {title, link, score, why} atau None."""
+        current_title = (last or {}).get("title", "")
+        seed = self._picker.seed or {}
+        seed_id = seed.get("id", "") or (last or {}).get("id", "")
+        seed_title = seed.get("title", "") or current_title
+        if not seed_id and not seed_title:
+            return None
+        candidates = []
+        if seed_id and _YT_ID_RE.match(seed_id):
+            for mix_url in (
+                    f"https://music.youtube.com/watch?v={seed_id}&list=RDAMVM{seed_id}",
+                    f"https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}"):
+                try:
+                    info = self.recommend_ydl.extract_info(mix_url, download=False)
+                    for e in (info or {}).get("entries") or []:
+                        if e and e.get("id"):
+                            candidates.append(e)
+                    if candidates:
+                        break
+                except Exception as e:
+                    print(f"[autoplay] fallback Mix gagal ({e})")
+        if not candidates and seed_title:
+            try:
+                info = self.search_ydl.extract_info(
+                    f"ytsearch15:{_song_key(seed_title)}", download=False)
+                candidates = (info or {}).get("entries") or []
+            except Exception as e:
+                print(f"[autoplay] fallback cari judul gagal ({e})")
+        for e in candidates:
+            if not e or e.get("_type") in ("channel", "playlist"):
+                continue
+            vid = e.get("id", "")
+            title = e.get("title") or ""
+            if not vid or not title:
+                continue
+            if not _looks_like_song(title, e.get("duration")):
+                continue
+            if self.autoplay_history.contains(vid, title, e.get("channel") or ""):
+                continue
+            if current_title and _same_song(title, current_title):
+                continue
+            print(f"[autoplay] fallback memakai: {title}")
+            return {"id": vid, "title": title,
+                    "channel": e.get("channel") or "",
+                    "artist": "", "duration": e.get("duration"),
+                    "score": 0, "why": "fallback",
+                    "link": f"https://www.youtube.com/watch?v={vid}"}
+        return None
+
+    def _verify_topic(self, video_id):
+        """Gerbang Topic buat SATU calon dari Mix/pencarian: apakah
+        video ini beneran lagu? True kalau channel/uploader-nya
+        berakhiran '- Topic' (trek resmi YouTube Music) atau
+        kategorinya 'Music'. False kalau terverifikasi bukan lagu.
+        None kalau tidak bisa dicek (error jaringan/ekstraksi).
+        Hasilnya di-cache di memori supaya tidak dicek berulang."""
+        if not video_id:
+            return None
+        if video_id in self._topic_cache:
+            return self._topic_cache[video_id]
+        verdict = None
+        try:
+            info = self._verify_ydl.extract_info(
+                f"https://www.youtube.com/watch?v={video_id}", download=False)
+            channel = ((info or {}).get("uploader")
+                       or (info or {}).get("channel") or "")
+            if channel.strip().endswith("- Topic"):
+                verdict = True
+            else:
+                cats = (info or {}).get("categories") or []
+                verdict = any(str(c).lower() == "music" for c in cats)
+        except Exception as e:
+            print(f"[autoplay] verifikasi Topic {video_id} gagal ({e})")
+            verdict = None
+        self._topic_cache[video_id] = verdict
+        return verdict
+
+    def _picker_fetch(self, kind, target, count):
+        """Fetcher buat picker: 'mix' (URL Mix yt-dlp flat), 'search'
+        (ytsearchN:...), 'radio' (radio ytmusicapi). Kembalikan list
+        baris dict {id, title, duration, channel, artist, live,
+        live_status, video_type, from_ytm}."""
+        if kind == "radio":
+            return self._radio_rows(target, count)
+        try:
+            if kind == "mix":
+                info = self.recommend_ydl.extract_info(target, download=False)
+            elif kind == "search":
+                info = self.search_ydl.extract_info(target, download=False)
+            else:
+                return []
+        except Exception as e:
+            print(f"[autoplay] fetch {kind} gagal ({e})")
+            return []
+        rows = []
+        for e in (info or {}).get("entries") or []:
+            if not e or e.get("_type") in ("channel", "playlist"):
+                continue
+            vid = e.get("id", "")
+            if not vid:
+                continue
+            live_status = e.get("live_status")
+            rows.append({
+                "id": vid,
+                "title": e.get("title") or "",
+                "duration": e.get("duration"),
+                "channel": e.get("channel") or e.get("uploader") or "",
+                "artist": e.get("artist") or "",
+                "live": bool(e.get("is_live"))
+                        or live_status in ("is_live", "is_upcoming"),
+                "live_status": live_status,
+                "video_type": None,
+                "from_ytm": kind == "mix" and "music.youtube.com" in (target or ""),
+            })
+        return rows
+
+    def _radio_rows(self, video_id, count):
+        """Radio YouTube Musik via ytmusicapi (get_watch_playlist
+        radio=True) sebagai baris kandidat picker. videoType ikut
+        dibawa: 'MUSIC_VIDEO_TYPE_ATV' = trek Topic resmi,
+        'MUSIC_VIDEO_TYPE_OMV' = video klip resmi, 'MUSIC_VIDEO_TYPE_UGC'
+        = upload pengguna (ditolak picker — di sinilah video
+        berita/vlog bersembunyi). List kosong kalau ytmusicapi tidak
+        terpasang / gagal."""
         try:
             from ytmusicapi import YTMusic
         except ImportError:
-            print("[autoplay] ytmusicapi tidak terpasang; fallback ke Mix yt-dlp")
+            print("[autoplay] ytmusicapi tidak terpasang; radio dilewati")
             return []
         try:
             ytm = YTMusic()
-            data = ytm.get_watch_playlist(videoId=video_id, limit=25, radio=True)
+            data = ytm.get_watch_playlist(videoId=video_id, limit=count,
+                                          radio=True)
         except Exception as e:
             print(f"[autoplay] get_watch_playlist gagal ({e})")
             return []
-        tracks = (data or {}).get("tracks") or []
-        # Validasi tiap calon lagu.
-        validated = []
-        seen_ids = set()
-        for track in tracks:
+        rows = []
+        seen = set()
+        for track in (data or {}).get("tracks") or []:
             if not isinstance(track, dict):
                 continue
             vid = track.get("videoId") or ""
-            if not vid:
+            if not vid or vid in seen:
                 continue
-            if vid in self._played_video_ids or vid in seen_ids:
-                continue
-            seen_ids.add(vid)
+            seen.add(vid)
             title = (track.get("title") or "").strip()
             if not title:
                 continue
-            # Saring judul bukan-musik (cara Alpha: _songlike) — radio
-            # YouTube Musik pun bisa kecampur video berita/tutorial.
-            if _BAD_TITLE_WORDS.search(title):
-                continue
             artists = track.get("artists") or []
-            artist_names = [ (a or {}).get("name", "") for a in artists if isinstance(a, dict) ]
-            artist_names = [ n for n in artist_names if n ]
-            # Harus ada artisnya — video bukan-musik (vlog/tutorial)
-            # tidak punya metadata artis di YouTube Musik.
-            if not artist_names:
-                continue
-            # Durasi wajar 60-600 detik: tolak Shorts/klip (<60 dtk)
-            # dan DJ set/podcast/ceramah (>600 dtk).
+            artist_names = [(a or {}).get("name", "") for a in artists
+                            if isinstance(a, dict)]
+            artist_names = [n for n in artist_names if n]
             dur = track.get("duration_seconds")
             if dur is None:
                 dur_str = track.get("duration") or ""
@@ -390,89 +1539,25 @@ class Player(mpv.MPV):
                         dur = dur * 60 + p
                 except (ValueError, TypeError):
                     dur = None
-            if dur is None or dur < 60 or dur > 600:
-                continue
-            link = f"https://music.youtube.com/watch?v={vid}"
-            validated.append({
+            rows.append({
+                "id": vid,
                 "title": title,
-                "link": link,
-                "videoId": vid,
-                "artist": artist_names[0],
+                "duration": dur,
+                "channel": "",
+                "artist": artist_names[0] if artist_names else "",
+                "live": False,
+                "live_status": None,
+                "video_type": track.get("videoType"),
+                "from_ytm": True,
             })
-        if not validated:
-            return []
-        # Rotasi artis: susun supaya lagu berturut-turut dari artis
-        # yang berbeda (ambil satu dari tiap artis bergiliran) — ini
-        # yang bikin autoplay ganti-ganti artis kayak MediaStreamer.
-        by_artist = {}
-        order = []
-        for song in validated:
-            key = (song["artist"] or "").lower()
-            if key not in by_artist:
-                by_artist[key] = []
-                order.append(key)
-            by_artist[key].append(song)
-        rotated = []
-        idx = 0
-        while len(rotated) < 15:
-            added_this_round = False
-            for key in order:
-                songs = by_artist[key]
-                if idx < len(songs):
-                    rotated.append(songs[idx])
-                    added_this_round = True
-                    if len(rotated) >= 15:
-                        break
-            if not added_this_round:
-                break
-            idx += 1
-        print(f"[autoplay] radio YouTube Musik: {len(rotated)} lagu lolos validasi (dari {len(tracks)} calon)")
-        return [{"title": s["title"], "link": s["link"]} for s in rotated]
+        return rows
 
-    def _fetch_mix_ytdlp(self, video_id):
-        """Cara lama: ambil Mix lewat yt-dlp (RDAMVM dulu, lalu RD).
-        Dipakai kalau ytmusicapi gagal / tidak ada lagu yang lolos."""
-        results = []
-        try:
-            # Mix YouTube MUSIK dulu (RDAMVM) supaya rekomendasinya
-            # cuma lagu — Mix YouTube biasa (RD) bisa kecampur video
-            # bukan-musik (vlog, video reaksi, dll.) yang ikut
-            # diputar autoplay dan bikin Emon bingung. Kalau Mix
-            # YouTube Musik kosong/gagal, jatuh ke Mix biasa (RD)
-            # supaya autoplay tetap dapat lagu baru.
-            mix_url = f"https://music.youtube.com/watch?v={video_id}&list=RDAMVM{video_id}"
-            info = self.recommend_ydl.extract_info(mix_url, download=False)
-            entries = info.get("entries") or []
-            if not entries:
-                print(f"[autoplay] Mix YouTube Musik kosong; fallback ke Mix biasa")
-                mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
-                info = self.recommend_ydl.extract_info(mix_url, download=False)
-                entries = info.get("entries") or []
-            for entry in entries:
-                if not entry:
-                    continue
-                if entry.get("_type") in ("channel", "playlist"):
-                    continue
-                entry_id = entry.get("id", "")
-                link = (entry.get("webpage_url") or entry.get("url") or
-                        (f"https://www.youtube.com/watch?v={entry_id}" if entry_id else ""))
-                if not link or "watch?v=" not in link:
-                    continue
-                title = entry.get("title") or ""
-                # Saring video bukan-musik (cara Alpha: _songlike) —
-                # Mix biasa bisa kecampur berita/tutorial/vlog.
-                if title and not _looks_like_song(title, entry.get("duration")):
-                    continue
-                if title:
-                    results.append({"title": title, "link": link})
-                if len(results) >= 20:
-                    break
-        except Exception as e:
-            print(f"Error fetching recommendations: {e}")
-        return results
-
-    def play_stream(self, link):
-        """Plays the audio stream using yt_dlp."""
+    def play_stream(self, link, by_user=False):
+        """Plays the audio stream using yt_dlp. by_user=True kalau lagu
+        ini dipilih langsung oleh pengguna (/p, /u, N, B, riwayat) —
+        lagu itu jadi seed autoplay yang baru; kalau False (lagu dari
+        autoplay), lagu cuma masuk riwayat + daftar 'diputar sejak
+        seed' supaya picker tidak mengulang artis yang baru diputar."""
         try:
             print(f"[player] play_stream mulai: {link}")
             info = self.ydl.extract_info(link, download=False)
@@ -504,13 +1589,25 @@ class Player(mpv.MPV):
                 print(f"[player] stream play gagal ({stream_err}); fallback: unduh dulu")
                 self._play_downloaded(link, info)
             self.current_link = link
-            # Catat videoId lagu yang diputar supaya rekomendasi autoplay
-            # tidak mengulang lagu yang sama.
+            # Catat lagu yang mulai diputar ke riwayat autoplay + picker:
+            # selalu masuk riwayat disk (anti-ulang); kalau dipilih user,
+            # jadi seed baru (pool picker dikosongkan) dan penghitung
+            # gagal autoplay di-reset.
             try:
+                _vid = ""
                 if "watch?v=" in link:
                     _vid = link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
-                    if _vid and _vid not in self._played_video_ids:
-                        self._played_video_ids.append(_vid)
+                _track = {
+                    "id": _vid or (info.get("id") or ""),
+                    "title": self._media_title or (info.get("title") or ""),
+                    "channel": (info.get("uploader") or info.get("channel") or ""),
+                    "artist": info.get("artist") or "",
+                }
+                if _track["id"] or _track["title"]:
+                    self._picker.on_played(_track, by_user=by_user)
+                    self._current_track = dict(_track)
+                    if by_user:
+                        self._autoplay_fails = 0
             except (AttributeError, TypeError, IndexError):
                 pass
             print(f"[player] observe idle-active mulai")
@@ -640,7 +1737,7 @@ class Player(mpv.MPV):
         if 1 <= index <= len(self.recent_history):
             title = list(self.recent_history.keys())[index - 1]
             link = self.recent_history[title]
-            self.play_stream(link)
+            self.play_stream(link, by_user=True)
             return f"Memutar: {title}"
         else:
             return "Nomor riwayat tidak valid."

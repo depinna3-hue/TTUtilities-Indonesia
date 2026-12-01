@@ -1,0 +1,8 @@
+# Data jalan (runtime) — jangan ikut ke GitHub.
+__pycache__/
+*.pyc
+config.ini
+cookies.txt
+autoplay_history.txt
+autoplay_mode.txt
+errors.log
