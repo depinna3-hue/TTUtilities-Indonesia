@@ -158,6 +158,7 @@ class Player(mpv.MPV):
     def play_stream(self, link):
         """Plays the audio stream using yt_dlp."""
         try:
+            print(f"[player] play_stream mulai: {link}")
             info = self.ydl.extract_info(link, download=False)
             # Pengaman: kalau yang diekstrak ternyata playlist/channel (mis.
             # lewat /u dengan tautan channel), ambil video pertamanya saja
@@ -171,15 +172,20 @@ class Player(mpv.MPV):
             print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
             self.is_playing = True
             try:
+                print(f"[player] mpv.play mulai")
                 self.play(direct_link)
+                print(f"[player] mpv.play kembali (tidak blokir)")
             except Exception as stream_err:
                 # mpv menolak URL stream-nya (mis. URL manifest/HLS YouTube):
                 # fallback ke unduh-dulu-putar-file-lokal.
                 print(f"[player] stream play gagal ({stream_err}); fallback: unduh dulu")
                 self._play_downloaded(link, info)
             self.current_link = link
+            print(f"[player] observe idle-active mulai")
             self.observe_property('idle-active', self._on_idle_active)
+            print(f"[player] observe idle-active selesai")
             self.add_to_recent_history(self.media_title, link)
+            print(f"[player] play_stream selesai: {self.media_title}")
 
         except Exception as e:
             print(f"Error playing stream: {e}")

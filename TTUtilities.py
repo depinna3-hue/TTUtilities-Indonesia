@@ -1365,6 +1365,7 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Mencari...")
 
             def search_callback(results):
+                print(f"[search] callback mulai, hasil={len(results) if results else 0}")
                 if results:
                     self.player.search_results = results
                     self.player.current_search_index = 0
@@ -1372,7 +1373,9 @@ class TTUtilities(TeamTalk):
                     first_video_title = self.player.search_results[self.player.current_search_index]['title']
                     self.player.current_link=first_video_link
                     self.enableVoiceTransmission(True)
+                    print(f"[search] play_stream mulai: {first_video_title}")
                     self.player.play_stream(first_video_link)
+                    print(f"[search] play_stream kembali, kirim Memutar ke PM")
                     # Kalau perintah dari PM, konfirmasi ke PM (ala MediaStreamer);
                     # kalau dari channel, umumkan ke channel hanya bila music_announce nyala.
                     if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
@@ -1380,6 +1383,7 @@ class TTUtilities(TeamTalk):
                     elif self.music_announce:
                         self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
+                    print(f"[search] callback selesai")
                 else:
                     if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
                         self.privateMessage(textmessage.nFromUserID, f"Tidak ada hasil untuk '{query}'.")
