@@ -397,6 +397,10 @@ class TTUtilities(TeamTalk):
                 self.ban_user(user_id, BanType.BANTYPE_USERNAME)
                 self.kick_user(user_id)
 
+        # Sapaan broadcast hanya untuk tamu (username kosong / guest / Tamu).
+        # User terdaftar tidak di-broadcast.
+        is_guest = ttstr(user.szUsername).lower() in ("", "guest", "tamu")
+
         country, city = self.get_user_location(user.nUserID)
         if country and city:
             if country.lower() in self.bot_config['banned_countries']:
@@ -418,13 +422,15 @@ class TTUtilities(TeamTalk):
                 ]
 
                 welcome_message = random.choice(welcome_messages)
-                self.send_broadcast_message(welcome_message)
+                if is_guest:
+                    self.send_broadcast_message(welcome_message)
 
             if user.nUserID not in self.user_ip_info: # Store after checking ban
                 self.user_ip_info[user.nUserID] = {"country": country, "city": city} 
         else:
             print(f"cannot identify the country name for that IP address  likely due to an invalid IP address: {ttstr(user.szIPAddress)}")
-            self.send_broadcast_message(f"{ttstr(user.szNickname)} baru saja masuk ke server! Halo, selamat datang ya! \U0001f496")
+            if is_guest:
+                self.send_broadcast_message(f"{ttstr(user.szNickname)} baru saja masuk ke server! Halo, selamat datang ya! \U0001f496")
 
     def should_kick_user(self, user: User):
         """Checks if the user should be kicked based on duration kick information."""

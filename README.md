@@ -12,9 +12,10 @@ yang diubah di sini hanya perbaikan bug dan terjemahan, dengan gaya sapaan imut 
    diubah jadi tulisan lalu dicek huruf per huruf, jadi tidak ada admin yang pernah
    dikenali dan semua perintah admin (`/b`, `/exec`, `/jail`, `/ban`, dll) diam-diam
    tidak jalan. Sudah diperbaiki jadi cek daftar yang benar.
-2. **Broadcast saat orang masuk jalan.** Setelan `detection_mode` harus `2` (All Accounts).
-   Kalau `1` (hanya tamu), tidak ada yang di-broadcast karena tamu di server kami
-   usernamenya `Tamu`, bukan `guest`. Bot juga sudah dikecualikan dari broadcast
+2. **Broadcast saat orang masuk hanya untuk tamu.** User terdaftar tidak di-broadcast,
+   hanya akun tamu (username kosong / `guest` / `Tamu`) yang disapa saat masuk. Setelan
+   `detection_mode` tetap `2` (All Accounts) supaya cek keamanan berlaku ke semua akun,
+   tapi sapaannya dibatasi ke tamu saja. Bot juga sudah dikecualikan dari broadcast
    dirinya sendiri saat start.
 3. **Bahasa Indonesia.** Semua pesan yang dilihat user diterjemahkan ke Bahasa Indonesia
    (gaya imut ala Nadia untuk sapaan). Tidak ada lagi pesan Inggris.
