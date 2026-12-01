@@ -442,14 +442,21 @@ def _is_version(title):
 _LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 # Gain + limiter (perbaikan audio — menyamai Alfia/Parekoy).
-# _GAIN: +6 dB sesudah loudnorm (menyamai maks Alfia 2,0x = +6 dB).
+# _GAIN: +10 dB sesudah loudnorm (maks Parekoy; +6 dB ternyata belum
+# cukup — Emon 1 Des 22:57 WIB: suara Nadia "masih sama" sesudah deploy
+# +6 dB, sementara Alfia/Parekoy di volume 50 saja sudah kencang banget.
+# Jalur Nadia (mpv -> PulseAudio -> monitor -> TeamTalk) lebih panjang
+# dari Alfia/Parekoy (PCM langsung ke TeamTalk), jadi butuh gain lebih
+# besar untuk hasil yang sama. +10 dB aman: limiter menahan puncak di
+# -1 dBFS (terbukti ffmpeg lokal: nada mean -4,0 dB, puncak -1,0 dBFS;
+# sinyal panas +3 dB pun puncaknya tetap -1,0 dBFS).
 # _LIMITER: alimiter ceiling -1 dBFS (0,891, cara Parekoy).
 # `level=false` WAJIB: bawaan alimiter `level=true` (auto level) memberi
 # makeup gain yang mendorong puncak kembali ke 0 dBFS (terbukti di
 # ffmpeg lokal 8.1.2: puncak +3 dB -> 0,00 dB dengan level=true,
 # -1,00 dB dengan level=false) — jadi tanpa level=false, ceiling
 # -1 dBFS tidak jalan dan limiter tidak menahan apa-apa.
-_GAIN = "volume=6dB"
+_GAIN = "volume=10dB"
 _LIMITER = "alimiter=limit=0.891:level=false"
 
 # Preset EQ: daftar (frekuensi Hz, gain dB) per preset. Dipakai filter
@@ -486,9 +493,9 @@ def _build_audio_chain(eq_preset="flat", speed=1.0, crossfade_secs=0,
     > 0 (fade-in 2 detik di awal; fade-out sepanjang crossfade di
     akhir lagu kalau durasinya diketahui dan lagunya cukup panjang —
     durasi harus > crossfade + 5 detik supaya fade-out tidak mulai
-    sebelum lagu benar-benar berjalan). Gain +6 dB dan limiter SELALU
+    sebelum lagu benar-benar berjalan). Gain +10 dB dan limiter SELALU
     ada di akhir (bukan setting) — loudnorm meratakan ke -14 LUFS,
-    gain menaikkan ke skala penuh (menyamai maks Alfia), limiter
+    gain menaikkan ke skala penuh (maks Parekoy), limiter
     menahan puncak di -1 dBFS supaya tidak distorsi."""
     parts = [_LOUDNORM]
     for freq, gain in _EQ_PRESETS.get(eq_preset or "flat", []):
@@ -1842,8 +1849,8 @@ class Player(mpv.MPV):
         self.volume=self.playback_config['default_volume']
         # Rantai pengeras suara (cara Parekoy): loudnorm memaksa semua
         # lagu ke -14 LUFS supaya kerasnya rata dan tidak ada lagu yang
-        # pelan sendiri, lalu gain +6 dB menaikkan ke skala penuh
-        # (menyamai maks Alfia), lalu limiter menahan puncak di -1 dBFS
+        # pelan sendiri, lalu gain +10 dB menaikkan ke skala penuh
+        # (maks Parekoy), lalu limiter menahan puncak di -1 dBFS
         # supaya tidak distorsi. Dipasang di mpv lewat properti 'af' —
         # berlaku untuk SEMUA pemutaran musik, baik jalur stream maupun
         # file unduhan (fallback), karena filter menempel di mpv-nya.
@@ -1860,8 +1867,11 @@ class Player(mpv.MPV):
         self._crossfade_secs = self._read_crossfade()
         self._eq_preset = self._read_eq_preset()
         self._speed = self._read_speed()
-        self.af = _build_audio_chain(
-            self._eq_preset, self._speed, self._crossfade_secs)
+        # Pasang rantai audio awal lewat _apply_audio_chain (bukan set
+        # langsung) supaya baris log diagnostik [audio] tercetak juga
+        # saat bot start — dari log Railway bisa diverifikasi bahwa
+        # gain benar-benar aktif di mpv, bukan cuma diset.
+        self._apply_audio_chain()
         # Perbaikan kecepatan (fix 5): mpv buffering kecil supaya cepat
         # bunyi — cache 2 detik (bawaan 10) + readahead 1 detik. Hanya
         # memengaruhi buffering, BUKAN rantai suara (loudnorm + volume
@@ -2024,17 +2034,32 @@ class Player(mpv.MPV):
         Dipanggil saat setting berubah dan sebelum tiap lagu diputar
         (supaya fade-out memakai durasi lagu itu). Kalau duration tidak
         dikasih, pakai durasi lagu yang sedang diputar
-        (self._current_info) kalau ada."""
+        (self._current_info) kalau ada.
+        Diagnostik (1 Des 2026, Emon: suara "masih sama" sesudah gain
+        +6 dB): sesudah memasang `af`, baca balik `af` + `volume` dari
+        mpv dan cetak ke log — supaya dari log Railway bisa dibuktikan
+        bahwa gain benar-benar AKTIF di mpv (bukan cuma diset tapi
+        ditolak/dibuang diam-diam). Kalau mpv menolak rantai, yang
+        terbaca akan beda dari yang dipasang. Baca-balik dibungkus
+        try/except supaya tidak pernah mengganggu pemutaran."""
         if duration is None:
             try:
                 duration = (getattr(self, "_current_info", None) or {}).get("duration")
             except Exception:
                 duration = None
-        self.af = _build_audio_chain(
+        chain = _build_audio_chain(
             getattr(self, "_eq_preset", "flat"),
             getattr(self, "_speed", 1.0),
             getattr(self, "_crossfade_secs", 0),
             duration)
+        self.af = chain
+        try:
+            _af_terbaca = self.af
+            _vol_terbaca = self.volume
+        except Exception:
+            _af_terbaca = "?"
+            _vol_terbaca = "?"
+        print(f"[audio] af aktif: {chain} | volume mpv: {_vol_terbaca} | af terbaca: {_af_terbaca}")
 
     def _read_autoplay_mode(self):
         """Baca mode autoplay tersimpan (mix/artist). Bawaan mix."""
