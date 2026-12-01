@@ -1,0 +1,2068 @@
+# -*- coding: utf-8 -*
+from TeamTalk5 import TeamTalk, User, UserType, UserAccount, UserRight, TextMessage, BanType, ttstr, BannedUser, TextMsgType, Subscription, TTMessage, VideoCodec, Channel, ChannelType, AudioCodec, OpusCodec, Codec, OPUS_APPLICATION_VOIP, RemoteFile
+import TeamTalk5
+import logging
+import time
+from datetime import datetime
+import re
+import configparser
+import os
+import requests
+import json
+import zipfile
+import sys
+import subprocess
+from tqdm import tqdm
+import random
+import threading
+from threading import Thread, Lock
+from concurrent.futures import ThreadPoolExecutor
+import paramiko
+import wikipedia
+import langdetect
+from gtts import gTTS
+from msspeech import MSSpeech
+import asyncio
+import ast
+from deep_translator import GoogleTranslator
+from bot.config_handler import ConfigHandler
+from bot.help import HelpCommands
+import string
+import yt_dlp
+from bot.player import Player
+from bot.account import Account
+
+def load_messages(filename):
+    with open(filename, "r", encoding="utf-8") as f:
+        messages = [line.strip() for line in f]
+    return messages
+
+def load_blacklist(filename):
+    with open(filename, "r", encoding="utf-8") as f:
+        blacklist = [line.strip().lower() for line in f]
+    return blacklist
+
+if not os.path.exists("files"):
+    os.makedirs("files")
+
+class TTUtilities(TeamTalk):
+    config_handler = ConfigHandler()
+    help_commands=HelpCommands()
+    user_speech_settings = {}
+    duration_kicks = {}
+    banned_users = {}
+    private_channels = {}
+    private_channel_lock = Lock()
+    download_in_progress = False
+    upload_timers = {}
+    pending_uploads = {}
+    notifications = {}
+    username_notifications = {}
+    user_messages = {}
+
+    def __init__(self):
+        super().__init__()
+        # Load config from the config handler
+        self.server_config = self.config_handler.get_server_config()
+        self.bot_config = self.config_handler.get_bot_config()
+        self.playback_config = self.config_handler.get_playback_config()
+        self.telegram_config = self.config_handler.get_telegram_config()
+        self.exclusion_config = self.config_handler.get_exclusion_config()
+        self.accounts_config = self.config_handler.get_accounts_config()
+        self.weather_config = self.config_handler.get_weather_config()
+        self.ssh_config = self.config_handler.get_ssh_config()
+        self.teamtalk_license_config = self.config_handler.get_teamtalk_license_config()
+        self.just_joined = True
+        self.detection_mode = None
+        self.custom_username = ""
+        self.excluded_ips = []
+        self.doSubscribe(0, Subscription.SUBSCRIBE_USER_MSG)
+        self.encrypted=False
+        self.user_ip_info = {}
+        self.user_join_timers={}
+        self.auto_translate = False
+        self.source_lang = None
+        self.target_lang = None
+        self.last_translated_message = None
+        self.translation_pool = ThreadPoolExecutor(max_workers=1)
+        self.translate_lock = threading.Lock()
+        self.last_t_command_time=0
+        self.user_translation_modes = {}
+        self.user_translation_cooldowns = {}
+        self.char_limit_mode=None
+        self.blacklist_mode=None
+        self.speech_engine = MSSpeech()
+        self.user_speech_settings = {}
+        self.speech_thread = None
+        self.voice_thread = None
+        self.duration_bans = {}
+        self.last_command_sender_id = None
+        self.last_command_sender_username = None
+        self.commands = self.help_commands.commands
+        self.player = Player()
+        self.account_creator=Account()
+        self.player.end_callback = self.on_playback_end
+        self.loading_new_track = False
+
+        if self.teamtalk_license_config['license_name'] is not None and self.teamtalk_license_config['license_key'] is not None:
+            TeamTalk5.setLicense(ttstr(self.teamtalk_license_config['license_name']), ttstr(self.teamtalk_license_config['license_key']))
+
+        self.check_for_updates()
+        try:
+            print("Initializing audio devices...")
+            self.initSoundInputDevice(self.playback_config['input_device'])
+            print("Audio devices Initialized.")
+        except Exception as e:
+            print("Error while initializing audio devices: {e}")
+
+        try:
+            self.connect(ttstr(self.server_config["address"]), self.server_config["port"], self.server_config["port"], bEncrypted=self.server_config["encrypted"])
+        except:
+            print("Error, Please check your config file and try again, or recreate your config file by deleting existing file and then run the bot")
+            input("Press Enter to quit...")
+            sys.exit(1)
+
+    def generate_password(self, length=random.randint(15, 32)):
+        """Generates a random password of specified length."""
+        characters = string.ascii_letters + string.digits
+        return ''.join(random.choice(characters) for i in range(length))
+
+    def check_for_updates(self):
+        current_version = "2.2.3"
+        update_url = "https://blindmasters.org/TTUtilities/version.txt"
+        download_url = "https://blindmasters.org/TTUtilities/TTUtilities.zip"
+
+        try:
+            response = requests.get(update_url)
+            response.raise_for_status()
+
+            server_version = response.text.strip()
+
+            if server_version > current_version:
+                print(f"A new version has been detected: {server_version}")
+                response = requests.get(download_url, stream=True)
+                response.raise_for_status()
+
+                total_size = int(response.headers.get('content-length', 0))
+                block_size = 4096
+                with open("TTUtilities.zip", "wb") as f:
+                    for data in tqdm(response.iter_content(block_size), total=total_size / block_size, unit='KiB'):
+                        f.write(data)
+
+                with zipfile.ZipFile("TTUtilities.zip", "r") as zip_ref:
+                    zip_ref.extractall(".")
+
+                print("Update downloaded and extracted successfully!")
+                input("Press Enter to quit.")
+                sys.exit(0)
+            else:
+                print("No updates found.")
+
+        except requests.exceptions.RequestException as e:
+            print(f"Failed to check for updates")
+
+    def onConnectSuccess(self):
+        print("Connected successfully!")
+        self.doLogin(ttstr(self.bot_config["nickname"]), ttstr(self.server_config["username"]), ttstr(self.server_config["password"]), ttstr(self.bot_config["client_name"]))
+
+    def onConnectFailed(self):
+        print("Could not connect to server " + self.server_config["address"] + "port = " + str(self.server_config["port"]))
+        print("Trying to reconnect.")
+        self.reconnect()
+
+    def onConnectionLost(self):
+        print("Connection lost. Trying to reconnect...")
+        self.reconnect()
+
+    def reconnect(self):
+        time.sleep(3)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+        os._exit(0)
+
+    def onCmdMyselfLoggedIn(self, userid, useraccount):
+        print("Logged in successfully")
+        while True:
+            channel_id=self.getChannelIDFromPath(ttstr(self.bot_config['default_channel']))
+            if channel_id == 0 or channel_id is None:
+                continue
+            else:
+                break
+        self.doJoinChannelByID(channel_id, ttstr(self.bot_config['channel_password']))
+        self.subscribe_user_messages()
+        self.subscribe_channel_messages()
+        if self.bot_config["status_message"] is not None:
+            self.doChangeStatus(ttstr(self.bot_config["gender"]), ttstr(self.bot_config["status_message"]))
+        else:
+            self.doChangeStatus(ttstr(self.bot_config["gender"]), ttstr(""))
+
+    def onCmdMyselfKickedFromChannel(self, channelid, user):
+        print("I've been kicked from the channel. Reconnecting in 5 seconds...")
+        time.sleep(5)
+        self.doLogin(ttstr(self.bot_config["nickname"]), ttstr(self.server_config["username"]), ttstr(self.server_config["password"]), ttstr(self.bot_config["client_name"]))
+        time.sleep(0.1)
+        self.doJoinChannelByID(self.getRootChannelID(), ttstr(""))
+        time.sleep(0.1)
+        self.subscribe_user_messages()
+        self.subscribe_channel_messages()
+        time.sleep(0.1)
+        if self.bot_config["status_message"] is not None:
+            self.doChangeStatus(ttstr(self.bot_config["gender"]), ttstr(self.bot_config["status_message"]))
+        else:
+            self.doChangeStatus(ttstr(self.bot_config["gender"]), ttstr(""))
+        time.sleep(0.1)
+        self.send_broadcast_message(f"Hei! Kenapa aku ditendang? \U0001f622")
+
+        self.config_handler.read_config_file()
+
+    def subscribe_user_messages(self):
+        users = self.getServerUsers()
+
+        for user in users:
+            self.doSubscribe(user.nUserID, Subscription.SUBSCRIBE_USER_MSG)
+            if self.bot_config['intercept_channel_messages'] is True:
+                self.doSubscribe(user.nUserID, 131072)
+                print(f"intercepting channel messages for user {ttstr(user.szNickname)}")
+            print("subscribed to user messages")
+
+    def subscribe_channel_messages(self):
+        channel_id = self.getMyChannelID()
+
+        result = self.doSubscribe(channel_id, Subscription.SUBSCRIBE_CHANNEL_MSG)
+        print("Subscribed to channel messages")
+
+    def handle_user_command(self, textmessage: TextMessage):
+        user_id = textmessage.nFromUserID
+        user=self.getUser(user_id)
+        if ttstr(textmessage.szMessage).startswith("/rate"):
+            try:
+                _, rate_value = textmessage.szMessage.split()
+                rate_value = int(rate_value)
+                if -100 <= rate_value <= 100:
+                    self.user_speech_settings.setdefault(user_id, {})["rate"] = rate_value
+                    self.privateMessage(user_id, f"Kecepatan suara diatur ke {rate_value}.")
+                else:
+                    self.privateMessage(user_id, "Nilai kecepatan tidak valid. Kecepatan harus antara -100 sampai 100.")
+            except ValueError:
+                self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /rate <nilai_kecepatan>.")
+        elif ttstr(textmessage.szMessage).startswith("/pitch"):
+            try:
+                _, pitch_value = textmessage.szMessage.split()
+                pitch_value = int(pitch_value)
+                if -100 <= pitch_value <= 100:
+                    self.user_speech_settings.setdefault(user_id, {})["pitch"] = pitch_value
+                    self.privateMessage(user_id, f"Nada suara diatur ke {pitch_value}.")
+                else:
+                    self.privateMessage(user_id, "Nilai nada tidak valid. Nada harus antara -100 sampai 100.")
+            except ValueError:
+                self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /pitch <nilai_nada>")
+        elif ttstr(textmessage.szMessage).startswith("/volume"):
+            try:
+                _, volume_value = textmessage.szMessage.split()
+                volume_value = float(volume_value)
+                if 0.1 <= volume_value <= 1.0:
+                    self.user_speech_settings.setdefault(user_id, {})["volume"] = volume_value
+                    self.privateMessage(user_id, f"Volume suara diatur ke {volume_value}.")
+                else:
+                    self.privateMessage(user_id, "Nilai volume tidak valid. Volume harus antara 0.1 sampai 1.0.")
+            except ValueError:
+                self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /volume <nilai_volume>")
+        elif ttstr(textmessage.szMessage).startswith("/voice") and " " in ttstr(textmessage.szMessage):
+            try:
+                _, voice_name = ttstr(textmessage.szMessage).split(" ", 1)
+                self.user_speech_settings.setdefault(user_id, {})["voice"] = voice_name
+                self.privateMessage(user_id, f"Suara diatur ke {voice_name}.")
+            except ValueError:
+                self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /voice <nama_suara>.")
+        elif textmessage.szMessage== ttstr("/s"):
+            if user.nChannelID != self.getMyChannelID():
+                self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+                return
+            self.handle_stop(textmessage)
+
+    def onCmdUserLoggedIn(self, user: User):
+        # Never act on our own login: with detection_mode=2 the bot would
+        # otherwise broadcast its own arrival at startup.
+        if user.nUserID == self.getMyUserID():
+            return
+        if self.just_joined:
+            self.just_joined = False
+            return
+        self.subscribe_user_messages()
+
+        if self.accounts_config['detect_server_admins']==True:
+            if user.uUserType==UserType.USERTYPE_ADMIN:
+                if ttstr(user.szUsername) in self.accounts_config['authorized_users']:
+                    pass
+                else:
+                    self.accounts_config['authorized_users'].append(ttstr(user.szUsername))
+
+        nickname = ttstr(user.szNickname)
+        if nickname in self.notifications:
+            notification_data = self.notifications[nickname]
+            user_id = notification_data["user_id"]
+            telegram_chat_id = notification_data["telegram_chat_id"]
+
+            self.send_telegram_notification(telegram_chat_id, f"Halo. Penting: {nickname} baru saja masuk ke server.")
+            del self.notifications[nickname]
+
+        username = ttstr(user.szUsername)
+        if username in self.username_notifications:
+            notification_data = self.username_notifications[username]
+            user_id = notification_data["user_id"]
+            telegram_chat_id = notification_data["telegram_chat_id"]
+
+            self.send_telegram_notification(telegram_chat_id, f"Halo. Penting: {username} baru saja masuk ke server.")
+            del self.username_notifications[username]
+
+        if username in self.user_messages:
+            for sender_data in self.user_messages[username]:
+                message = sender_data["message"]
+                sender_username = sender_data["sender_username"] or "Pengguna Tidak Dikenal"
+                sender_nickname = sender_data["sender_nickname"]
+                self.privateMessage(user.nUserID, f"Kamu punya pesan dari {sender_username} ({sender_nickname}): {message}")
+            del self.user_messages[username]
+
+        if username and username in self.exclusion_config["usernames"] or \
+           nickname and nickname in self.exclusion_config["nicknames"]:
+            print(f"User {nickname} is excluded, skipping action.")
+            return
+
+        if ttstr(user.szUsername) in self.bot_config["jail_users"] or ttstr(user.szNickname) in self.bot_config["jail_names"]:
+            jail_channel_id = self.getChannelIDFromPath(ttstr(self.bot_config["jail_channel"]))
+            self.doMoveUser(user.nUserID, jail_channel_id)
+
+        if self.should_kick_user(user):
+            self.kick_user(user.nUserID)
+            return
+
+        if ttstr(user.szIPAddress) in self.duration_bans:
+            duration_seconds, end_time = self.duration_bans[user.szIPAddress]
+            if time.time() < end_time:
+                print(f"Duration ban (IP) activated for {ttstr(user.szNickname)}")
+                self.kick_user(user.nUserID)
+            else:
+                del self.duration_bans[user.szIPAddress]
+        elif ttstr(user.szUsername) in self.duration_bans:
+            duration_seconds, end_time = self.duration_bans[user.szUsername]
+            if time.time() < end_time:
+                print(f"Duration ban (Username) activated for {ttstr(user.szNickname)}")
+                self.kick_user(user.nUserID)
+            else:
+                del self.duration_bans[user.szUsername]
+
+        blacklist = load_blacklist("blacklist.txt")
+
+        if self.accounts_config["detection_mode"] == 1:
+            if ttstr(user.szUsername)!=ttstr("guest"):
+                return
+        elif self.accounts_config["detection_mode"] == 3:
+            if ttstr(user.szUsername) != self.accounts_config["custom_username"]:
+                return
+
+        user_id = user.nUserID
+        nickname_words = ttstr(user.szNickname.lower()).split()  # Split nickname into words
+
+        if any(word in blacklist for word in nickname_words):
+            if self.bot_config["blacklist_mode"]==1:
+                self.kick_user(user_id)
+            elif self.bot_config["blacklist_mode"]==2:
+                self.ban_user(user_id, BanType.BANTYPE_USERNAME)
+                self.kick_user(user_id)
+            return
+
+        if self.bot_config['prevent_noname'] is True:
+            if ttstr(user.szNickname) == ttstr("") or re.match(r"^NoName\s*(?:-\s*#\d+)?$", ttstr(user.szNickname)):
+                self.privateMessage(user_id, self.bot_config['noname_note'])
+                self.kick_user(user.nUserID)
+
+        ip_address = ttstr(user.szIPAddress)
+
+        if ip_address in self.exclusion_config["ips"]:
+                return
+        elif user.szNickname in self.duration_kicks:
+            return
+
+        if self.bot_config['vpn_detection'] == True:
+            if self.is_vpn(ip_address):
+                self.ban_user(user.nUserID, BanType.BANTYPE_IPADDR)
+                self.send_broadcast_message(f"{ttstr(user.szNickname)} diblokir karena memakai VPN.")
+                self.kick_user(user.nUserID)
+
+        if len(ttstr(user.szNickname)) > self.bot_config["char_limit"] and self.bot_config['char_limit'] > 0:
+            if self.bot_config["char_limit_mode"]==1:
+                self.send_broadcast_message(f"{ttstr(user.szNickname)} ditendang karena namanya lebih dari {self.bot_config['char_limit']} karakter.")
+                self.privateMessage(user_id, f"{ttstr(user.szNickname)} ditendang karena namanya lebih dari {self.bot_config['char_limit']} karakter.")
+                self.kick_user(user_id)
+            elif self.bot_config["char_limit_mode"]==2:
+                self.ban_user(user_id, BanType.BANTYPE_USERNAME)
+                self.kick_user(user_id)
+
+        country, city = self.get_user_location(user.nUserID)
+        if country and city:
+            if country.lower() in self.bot_config['banned_countries']:
+                self.ban_user(user.nUserID, BanType.BANTYPE_USERNAME)
+                self.send_broadcast_message(f"Hei {ttstr(user.szNickname)}, maaf ya, tempat ini bukan buat kamu dari {country}. Silakan pergi.")
+                self.kick_user(user.nUserID) 
+                return
+            else:
+                welcome_messages = [
+                    f"Selamat datang ya, {ttstr(user.szNickname)} sayang! Kamu dari {country}, senang banget kamu sudah datang! \U0001f496",
+                    f"Halo-halo, {ttstr(user.szNickname)} dari {country}! Selamat bergabung di istana ini ya, semoga betah! \U0001f496",
+                    f"Salam kenal ya, {ttstr(user.szNickname)} dari {country}! Senang sekali kamu ada di sini, jangan sungkan-sungkan ya! \U0001f496",
+                    f"Hai hai, {ttstr(user.szNickname)}! Selamat datang dari {country}! Senang banget ketemu kamu di sini! \U0001f496",
+                    f"Wah wah, {ttstr(user.szNickname)} baru saja datang dari {country}! Ayo kita seru-seruan bareng, pasti asyik! \U0001f389",
+                    f"Lihat siapa yang datang! {ttstr(user.szNickname)} dari {country} baru saja masuk! Halo, selamat datang ya! \U0001f496",
+                    f"Semangat dan vibes baik buat {ttstr(user.szNickname)} dari {country}! Selamat datang ya, temanku tersayang! \U0001f496",
+                    f"Kejutan, kejutan! Ini {ttstr(user.szNickname)} dari {country}! Senang sekali kamu datang, selamat bergabung ya! \U0001f496",
+                    f"Keseruan pun dimulai! Selamat datang, {ttstr(user.szNickname)} dari negeri {country} yang indah! Semoga betah ya! \U0001f389"
+                ]
+
+                welcome_message = random.choice(welcome_messages)
+                self.send_broadcast_message(welcome_message)
+
+            if user.nUserID not in self.user_ip_info: # Store after checking ban
+                self.user_ip_info[user.nUserID] = {"country": country, "city": city} 
+        else:
+            print(f"cannot identify the country name for that IP address  likely due to an invalid IP address: {ttstr(user.szIPAddress)}")
+            self.send_broadcast_message(f"{ttstr(user.szNickname)} baru saja masuk ke server! Halo, selamat datang ya! \U0001f496")
+
+    def should_kick_user(self, user: User):
+        """Checks if the user should be kicked based on duration kick information."""
+        for user_data in list(self.duration_kicks.keys()):
+            (nickname, ip_address, username) = user_data
+            (duration_seconds, end_time) = self.duration_kicks[user_data]
+
+            if time.time() < end_time:
+                if (nickname == ttstr(user.szNickname) or 
+                    (ip_address == ttstr(user.szIPAddress) and username != "guest") or
+                    (username == ttstr(user.szUsername) and username != "guest" and username != self.accounts_config['custom_username'])):
+                    return True
+            else:
+                del self.duration_kicks[user_data]
+        return False
+
+    def send_telegram_notification(self, chat_id, message):
+        """Sends a notification to the specified Telegram chat ID."""
+        url = f"https://api.telegram.org/bot{self.telegram_config['telegram_bot_token']}/sendMessage"
+        data = {
+            "chat_id": chat_id,
+            "text": message
+        }
+        try:
+            response = requests.post(url, json=data)
+            response.raise_for_status()
+        except requests.exceptions.RequestException as e:
+            print(f"Error sending Telegram notification: {e}")
+
+    def onCmdUserJoinedChannel(self, user: User):
+        if ttstr(user.szUsername) in self.bot_config["jail_users"] or user.szNickname in self.bot_config["jail_names"]:
+            jail_channel_id = self.getChannelIDFromPath(ttstr(self.bot_config["jail_channel"]))
+            if user.nChannelID != jail_channel_id:
+                self.doMoveUser(user.nUserID, jail_channel_id)  # Move user back to jail channel
+                self.track_user_joins(user)
+
+    def onCmdUserLeftChannel(self, channelid: int, user: User):
+        user_id = user.nUserID
+        if user_id in self.user_translation_modes:
+            del self.user_translation_modes[user_id]
+        if user_id in self.user_translation_cooldowns:
+            del self.user_translation_cooldowns[user_id]
+        self.cleanup_private_channel(user)
+
+    def onCmdUserLoggedOut(self, user: User):
+        user_id = user.nUserID
+        if user_id in self.user_translation_modes:
+            del self.user_translation_modes[user_id]
+        if user_id in self.user_translation_cooldowns:
+            del self.user_translation_cooldowns[user_id]
+        if user_id in self.user_speech_settings:
+            del self.user_speech_settings[user_id]
+        if user_id in self.user_ip_info:
+            del self.user_ip_info[user_id]
+        self.cleanup_private_channel(user)
+
+    def cleanup_private_channel(self, user: User):
+        """Checks if a private channel needs to be deleted."""
+        with self.private_channel_lock:
+            channel_keys = list(self.private_channels.keys()) 
+
+            for users in channel_keys:
+                if ttstr(user.szNickname) in users:
+                    self.doRemoveChannel(self.private_channels[users].nChannelID)
+                    del self.private_channels[users]
+
+    def track_user_joins(self, user: User):
+        user_id = user.nUserID
+        if user_id not in self.user_join_timers:
+            self.user_join_timers[user_id] = {
+                "start_time": time.time(),
+                "join_count": 1
+            }
+            Thread(target=self.monitor_user_joins, args=(user_id,)).start()
+        else:
+            self.user_join_timers[user_id]["join_count"] += 1
+
+    def monitor_user_joins(self, user_id):
+        timer_data = self.user_join_timers[user_id]
+        warning_sent = False  # Flag to keep track if warning has been sent
+        while time.time() - timer_data["start_time"] < self.bot_config["jail_timer_seconds"]:
+            if timer_data["join_count"] >=3 and not warning_sent:
+                self.privateMessage(user_id, "Peringatan: Kamu sudah mencoba keluar dari penjara lebih dari 3 kali. Kalau terus spam, kamu akan diblokir. Jangan spam ya!")
+                warning_sent=True
+            time.sleep(1)
+            if timer_data["join_count"] >= self.bot_config["jail_flood_count"]:
+                user = self.getUser(user_id)
+                if ttstr(user.szUsername)=="guest":
+                    self.ban_user(user_id, BanType.BANTYPE_IPADDR)
+                else:
+                    self.ban_user(user_id, BanType.BANTYPE_USERNAME)
+                self.kick_user(user_id)
+                self.send_broadcast_message(f"{ttstr(user.szNickname)} diblokir karena berkali-kali mencoba keluar dari penjara.")
+                break
+        del self.user_join_timers[user_id]
+
+    def split_long_message(self, message, chunk_size=500):
+        chunks = []
+        while message:
+            chunk = message[:chunk_size]
+            message = message[chunk_size:]
+            if message:
+                last_space = chunk.rfind(" ")
+                if last_space != -1:
+                    chunk = chunk[:last_space]
+                    message = chunk[last_space + 1:] + message
+            chunks.append(chunk)
+        return chunks
+
+    def onCmdUserTextMessage(self, textmessage: TextMessage):
+        print(f"Message received: {ttstr(textmessage.szMessage)} from {ttstr(textmessage.szFromUsername)}")
+        blacklist = load_blacklist("blacklist.txt")
+        pattern = r"\b(" + "|".join(blacklist) + r")\b"
+
+        if re.search(pattern, ttstr(textmessage.szMessage), re.IGNORECASE):
+            streamer=TeamTalk5.VideoCodec()
+            streamer.nCodec=1
+            self.startStreamingMediaFileToChannel(ttstr(os.path.join("files", "blacklist.wav")), streamer)
+            if self.bot_config['blacklist_mode']==1:
+                self.kick_user(textmessage.nFromUserID)
+            else:
+                self.ban_user(textmessage.nFromUserID)
+                self.kick_user(textmessage.nFromUserID)
+            return
+
+        if textmessage.szMessage.startswith(ttstr("/weather")):
+            command, *rest = ttstr(textmessage.szMessage).split(maxsplit=1)
+            sender_user_id = textmessage.nFromUserID
+            sender_channel_id = self.getUser(sender_user_id).nChannelID
+
+            if rest:
+                target_user = self.getUserByName(rest[0])
+                if not target_user:
+                    if textmessage.nMsgType == 1:
+                        self.privateMessage(sender_user_id, f"Pengguna '{rest[0]}' tidak ditemukan.")
+                    else:
+                        self.send_message(f"Pengguna '{rest[0]}' tidak ditemukan.", sender_channel_id or 0)
+                    return
+                lookup_user_id = target_user.nUserID
+            else:
+                lookup_user_id = sender_user_id
+
+            if lookup_user_id in self.user_ip_info:
+                country = self.user_ip_info[lookup_user_id]["country"]
+                city = self.user_ip_info[lookup_user_id]["city"]
+            else:
+                country, city = self.get_user_location(lookup_user_id)
+                if country and city:
+                    self.user_ip_info[lookup_user_id] = {"country": country, "city": city}
+
+            if country and city:
+                weather_info = self.get_weather(country, city)
+                if textmessage.nMsgType == 1:
+                    self.privateMessage(sender_user_id, weather_info)
+                else:
+                    self.send_message(weather_info, sender_channel_id or 0)
+
+            else:
+                error_msg = "Tidak bisa mendapatkan info lokasi."
+                if textmessage.nMsgType == 1:
+                    self.privateMessage(sender_user_id, error_msg)
+                else:
+                    self.send_message(error_msg, sender_channel_id or 0)  # handle server messages
+        elif textmessage.szMessage.startswith(ttstr("/search")):
+            query = ttstr(textmessage.szMessage).split("/search ", 1)[1]
+            lang = langdetect.detect(query)
+            wikipedia.set_lang(lang)
+
+            try:
+                summary = wikipedia.summary(query, sentences=10)
+
+                if isinstance(summary, list):
+                    summary = summary[0]
+
+                if len(summary) > 500:
+                    chunks = self.split_long_message(summary)
+                    for chunk in chunks:
+                        self.privateMessage(textmessage.nFromUserID, chunk)
+                else:
+                    self.privateMessage(textmessage.nFromUserID, summary)
+
+                page_url = wikipedia.page(query).url
+                self.privateMessage(textmessage.nFromUserID, f"Tautan Wikipedia: {page_url}")
+
+            except wikipedia.exceptions.PageError:
+                self.privateMessage(textmessage.nFromUserID, "Halaman tidak ditemukan di Wikipedia.")
+            except wikipedia.exceptions.DisambiguationError as e:
+                self.privateMessage(textmessage.nFromUserID, f"Ada beberapa halaman untuk '{query}'. Tolong lebih spesifik ya.")
+        elif textmessage.szMessage.startswith(ttstr("/file")):
+            query = ttstr(textmessage.szMessage).split("/file ", 1)[1]
+            lang = langdetect.detect(query)
+            wikipedia.set_lang(lang)
+
+            try:
+                filename = os.path.join("files", f"{query}.html")
+                with open(filename, "w", encoding="utf-8") as f:
+                    f.write(wikipedia.page(query).html())
+
+                self.doSendFile(self.getMyChannelID(), ttstr(filename))
+
+                self.send_message(f"Wikipedia page for '{query}' uploaded as {filename}")
+
+            except wikipedia.exceptions.PageError:
+                self.send_message("Halaman tidak ditemukan di Wikipedia.")
+            except wikipedia.exceptions.DisambiguationError as e:
+                self.send_message(f"Ada beberapa halaman untuk '{query}'. Tolong lebih spesifik ya.")
+        elif textmessage.szMessage==ttstr("/reboot") or textmessage.szMessage.startswith(ttstr("/exec")) or textmessage.szMessage.startswith(ttstr("/db ")) or textmessage.szMessage.startswith(ttstr("/udb ")) or textmessage.szMessage.startswith(ttstr("/dk ")) or textmessage.szMessage.startswith(ttstr("/b ")) or textmessage.szMessage.startswith(ttstr("/clear ")) or textmessage.szMessage.startswith(ttstr("/clear")) or textmessage.szMessage.startswith(ttstr("/jail")) or textmessage.szMessage.startswith(ttstr("/unjail")) or textmessage.szMessage.startswith(ttstr("/cn")) or textmessage.szMessage==ttstr("/save") or textmessage.szMessage==ttstr("/jails") or textmessage.szMessage.startswith(ttstr("/cs")) or textmessage.szMessage.startswith(ttstr("/cg")) or textmessage.szMessage.startswith(ttstr("/new")):
+            self.handle_admin_commands(textmessage)
+        sender = self.getUser(textmessage.nFromUserID)
+        user_id = textmessage.nFromUserID
+        if textmessage.szMessage.startswith(ttstr("/rate")):
+            self.handle_user_command(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/pitch")):
+            self.handle_user_command(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/volume")):
+            self.handle_user_command(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/voice")):
+            self.handle_user_command(textmessage)
+        elif textmessage.szMessage==ttstr("/s"):
+            self.handle_user_command(textmessage)
+        elif textmessage.szMessage == ttstr("/ld"):
+            if user_id in self.user_speech_settings:
+                if self.user_speech_settings[user_id].get("lang_detection", False):
+                    self.user_speech_settings[user_id]["lang_detection"] = False
+                    self.privateMessage(user_id, "Deteksi bahasa sekarang MATI.")
+                else:
+                    self.user_speech_settings[user_id]["lang_detection"] = True
+                    self.privateMessage(user_id, "Deteksi bahasa sekarang NYALA.")
+            else:
+                self.user_speech_settings[user_id] = {"lang_detection": True}
+                self.privateMessage(user_id, "Deteksi bahasa sekarang NYALA.")
+        elif textmessage.szMessage.startswith(ttstr("/say")):
+            if sender.nChannelID != self.getMyChannelID():
+                self.privateMessage(user_id, "Maaf, kamu tidak ada di channel yang sama")
+                return
+
+            try:
+                text_to_speak = ttstr(textmessage.szMessage).split("/say ", 1)[1]
+                if text_to_speak:
+                    self.speak(text_to_speak, user_id)
+                else:
+                    self.privateMessage(user_id, "Tolong tulis teks yang mau dibacakan.")
+            except:
+                self.privateMessage(user_id, "Tolong tulis teks yang mau dibacakan.")
+        elif textmessage.szMessage.startswith(ttstr("'")):
+            if sender.nChannelID != self.getMyChannelID():
+                self.privateMessage(user_id, "Maaf, kamu tidak ada di channel yang sama")
+                return
+
+            try:
+                text_to_speak = ttstr(textmessage.szMessage).split("' ", 1)[1]
+                if text_to_speak:
+                    self.speak(text_to_speak, user_id)
+                else:
+                    self.privateMessage(user_id, "Tolong tulis teks yang mau dibacakan.")
+            except:
+                self.privateMessage(user_id, "Tolong tulis teks yang mau dibacakan.")
+        elif textmessage.szMessage.startswith(ttstr("/get_voices")) and textmessage.nMsgType==TextMsgType.MSGTYPE_USER:
+            self.list_voices_thread(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/private ")) and textmessage.nMsgType==TextMsgType.MSGTYPE_USER:
+            self.handle_private_channel(textmessage)
+        elif textmessage.szMessage == ttstr("/who") and textmessage.nMsgType==TextMsgType.MSGTYPE_USER:
+            self.handle_who_command(textmessage.nFromUserID)
+        elif textmessage.szMessage == ttstr("/whoall") and textmessage.nMsgType==TextMsgType.MSGTYPE_USER:
+            self.handle_whoall_command(textmessage.nFromUserID)
+        elif textmessage.szMessage.startswith(ttstr("/dl")):
+            if not self.download_in_progress:
+                self.handle_download_command(textmessage)
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Unduhan sedang berjalan. Mohon tunggu ya.")
+        elif textmessage.szMessage.startswith(ttstr("/notify ")):
+            self.handle_notify_command(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/unotify ")):
+            self.handle_unotify_command(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/pm")):
+            self.handle_tell_command(textmessage)
+        elif textmessage.szMessage == ttstr("/messages"):
+            self.handle_messages_command(textmessage)
+        elif textmessage.szMessage == ttstr("/users"):
+            self.handle_users_command(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/u ")):
+            self.handle_play(textmessage)
+        elif textmessage.szMessage == ttstr("/p"):
+            self.handle_pause(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/p ")):
+            self.handle_youtube_search(textmessage)
+        elif textmessage.szMessage==ttstr("/n"):
+            self.handle_next_track(textmessage)
+        elif textmessage.szMessage==ttstr("/b"):
+            self.handle_previous_track(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("+")):
+            self.handle_seek_forward(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("-")):
+            self.handle_seek_back(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/v")):
+            self.handle_change_volume(textmessage)
+        elif textmessage.szMessage==ttstr("/gl"):
+            self.get_video_link(textmessage)
+        elif textmessage.szMessage == ttstr("/myinfo"):
+            self.last_command_sender_id = textmessage.nFromUserID
+            self.last_command_sender_username = ttstr(textmessage.szFromUsername)
+            self.doListUserAccounts(0, 100)
+        elif textmessage.szMessage==ttstr("/d"):
+            self.get_duration(textmessage)
+        elif textmessage.szMessage == ttstr("/r"):
+            self.handle_recent_history(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/r ")):
+            self.handle_play_from_history(textmessage)
+        if textmessage.nMsgType==TextMsgType.MSGTYPE_USER:
+            user_id = textmessage.nFromUserID
+            if textmessage.szMessage.startswith(ttstr("/help")):
+                self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
+                Oleh tim Blind Masters
+                https://blindmasters.org""")
+                self.privateMessage(textmessage.nFromUserID, "Perintah yang tersedia:")
+                for command, description in self.commands.items():
+                    message = f"{command} : {description}"
+                    self.privateMessage(textmessage.nFromUserID, message)
+            if not ttstr(textmessage.szMessage).startswith(("/", "+", "-", "'")):
+                if user_id not in self.user_translation_modes:
+                    self.privateMessage(user_id, "Perintah tidak valid. Kirim /help untuk melihat daftar perintah.")
+        sender = self.getUser(textmessage.nFromUserID)  # Get the User object of the sender
+        if not (textmessage.szFromUsername== self.server_config["username"] and ttstr(sender.szNickname) == self.bot_config["nickname"]):
+            if textmessage.szMessage.startswith(ttstr("/t")):
+                if time.time() - self.last_t_command_time >= 10:
+                    if self.auto_translate:
+                        self.auto_translate = False
+                        self.send_message("Auto-translate is now OFF.")
+                    else:
+                        try:
+                            _, source_lang, target_lang = ttstr(textmessage.szMessage).split()
+                            self.source_lang = source_lang
+                            self.target_lang = target_lang
+                            self.auto_translate = True
+                            self.send_message(f"Auto-translate is now ON: {source_lang} -> {target_lang}")
+                        except ValueError:
+                            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /t [bahasa_asal] [bahasa_tujuan]")
+                    self.last_t_command_time = time.time()  # Update last command time
+                else:
+                    self.privateMessage(textmessage.nFromUserID, "Mohon tunggu 10 detik sebelum memakai perintah /t lagi.")
+            elif self.auto_translate and (textmessage.nMsgType == TextMsgType.MSGTYPE_CHANNEL or textmessage.nMsgType == TextMsgType.MSGTYPE_BROADCAST):
+                self.translation_pool.submit(self._translate_and_send, textmessage)
+        if textmessage.nMsgType ==1:
+            user_id = textmessage.nFromUserID
+            if textmessage.szMessage == ttstr("/pt"):
+                if user_id in self.user_translation_modes:
+                    del self.user_translation_modes[user_id]
+                    self.privateMessage(user_id, "Mode terjemahan pribadi dimatikan.")
+                else:
+                    self.privateMessage(user_id, "Mode terjemahan pribadi sedang tidak aktif.")
+            elif textmessage.szMessage.startswith(ttstr("/pt ")):
+                try:
+                    _, source_lang, target_lang = ttstr(textmessage.szMessage).split()
+                    self.user_translation_modes[user_id] = {
+                        "source": source_lang,
+                        "target": target_lang,
+                    }
+                    self.privateMessage(user_id, f"Mode terjemahan pribadi dinyalakan: {source_lang} -> {target_lang}")
+                except ValueError:
+                    self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /pt [bahasa_asal] [bahasa_tujuan]")
+            elif user_id in self.user_translation_modes:
+                if user_id in self.user_translation_cooldowns:
+                    if time.time() - self.user_translation_cooldowns[user_id] < 1.3:
+                        return
+                self.user_translation_cooldowns[user_id] = time.time()
+
+                self.translate_and_send_private_message(textmessage, user_id)
+        else:
+            super().onCmdUserTextMessage(textmessage)
+
+    def translate_and_send_private_message(self, textmessage, user_id):
+        user = self.getUser(user_id)
+        channel_id=user.nChannelID
+        translation_mode = self.user_translation_modes[user_id]
+        try:
+            translated = GoogleTranslator(
+                source=translation_mode["source"], target=translation_mode["target"]
+            ).translate(ttstr(textmessage.szMessage))
+            if channel_id is not self.getMyChannelID():
+                del self.user_translation_modes[user_id]
+                self.privateMessage(user_id, "Maaf, mode ini hanya bisa dinyalakan kalau bot dan kamu ada di channel yang sama")
+            else:
+                self.send_message(f"{ttstr(user.szNickname)} says: {translated}")
+        except ValueError as e:
+            self.privateMessage(user_id, f"Maaf: Bahasa tidak didukung ({e})")
+            del self.user_translation_modes[user_id]  # Disable mode on error
+
+    def speak(self, text_to_speak, user_id, filename="speech.mp3"):
+        """Handles speech synthesis in a separate thread using asyncio.run()."""
+        def run_speech_synthesis():
+            asyncio.run(self._speak(text_to_speak, user_id, filename))
+
+        if self.speech_thread is not None and self.speech_thread.is_alive():
+            self.speech_thread.join()
+
+        self.speech_thread = Thread(target=run_speech_synthesis)
+        self.speech_thread.start()
+
+    async def _speak(self, text_to_speak, user_id, language="en-us", filename="speech.mp3"):
+        """Asynchronous speech synthesis logic."""
+        try:
+            user_settings = self.user_speech_settings.get(user_id, {})
+            voice_name = user_settings.get("voice")
+            rate = user_settings.get("rate", 0)
+            pitch = user_settings.get("pitch", 0)
+            volume = user_settings.get("volume", 1.0)
+            lang_detection = user_settings.get("lang_detection", False)
+
+            if lang_detection:
+                try:
+                    detected_lang = langdetect.detect(text_to_speak)
+                    voices = await self.speech_engine.get_voices_list()
+                    matching_voices = [voice for voice in voices if voice["Locale"].lower().startswith(detected_lang)]
+                    if matching_voices:
+                        voice_name = random.choice(matching_voices)["ShortName"]
+                        self.privateMessage(user_id, f"Memakai suara untuk {detected_lang}: {voice_name}")
+                    else:
+                        tts = gTTS(text=text_to_speak, lang=detected_lang)
+                        tts.save(os.path.join("files", filename))
+                        self.privateMessage(user_id, f"Bahasa yang terdeteksi ({detected_lang}) tidak tersedia di MSSpeech, memakai gTTS.")
+                        streamer = TeamTalk5.VideoCodec()
+                        streamer.nCodec = 1
+                        user = self.getUser(user_id)
+                        channel_id = user.nChannelID
+                        if channel_id == self.getMyChannelID():
+                            self.startStreamingMediaFileToChannel(ttstr(os.path.join("files", filename)), streamer)
+                        else:
+                            pass
+                        return
+
+                except langdetect.lang_detect_exception.LangDetectException:
+                    self.privateMessage(user_id, "Deteksi bahasa gagal. Memakai suara bawaan.")
+
+            if voice_name is None:
+                await self.speech_engine.set_voice("en-US-JennyNeural")
+            else:
+                await self.speech_engine.set_voice(voice_name)
+            if rate != 0:
+                await self.speech_engine.set_rate(rate)
+            if pitch != 0:
+                await self.speech_engine.set_pitch(pitch)
+            if volume != 1.0:
+                await self.speech_engine.set_volume(volume)
+
+            bytes_written = await self.speech_engine.synthesize(text_to_speak, os.path.join("files", filename))
+
+            if bytes_written > 0:
+                streamer = TeamTalk5.VideoCodec()
+                streamer.nCodec = 1
+                user = self.getUser(user_id) 
+                channel_id = user.nChannelID
+                if channel_id == self.getMyChannelID():
+                    self.startStreamingMediaFileToChannel(ttstr(os.path.join("files", filename)), streamer)
+                else:
+                    pass  # Handle cases where bot and user are not in the same channel
+
+        except (ValueError, langdetect.lang_detect_exception.LangDetectException) as e:
+            self.privateMessage(user_id, f"Maaf, terjadi kesalahan: {e}")
+
+    def list_voices_thread(self, textmessage: TextMessage):
+        """Handles the /voices command in a separate thread to run asynchronously."""
+        user_id = textmessage.nFromUserID
+        def run_list_voices():
+            asyncio.run(self._list_voices(textmessage))
+
+        if self.voice_thread is not None and self.voice_thread.is_alive():
+            self.voice_thread.join()
+
+        self.voice_thread = Thread(target=run_list_voices)
+        self.voice_thread.start()
+
+    async def _list_voices(self, textmessage: TextMessage):
+        """Asynchronous logic for listing voices."""
+        user_id = textmessage.nFromUserID
+        voices = await self.speech_engine.get_voices_list()
+        if textmessage.szMessage.startswith(ttstr("/get_voices ")):
+            lang_code = ttstr(textmessage.szMessage).split("/get_voices ", 1)[1].strip()
+            for voice in voices:
+                if voice["Locale"].lower().startswith(lang_code): 
+                    self.privateMessage(user_id, f"Nama: {voice['FriendlyName']}, Nama pendek: {voice['ShortName']}, Bahasa: {voice['Locale']}")
+        else:
+            for voice in voices:
+                self.privateMessage(user_id, f"Nama: {voice['FriendlyName']}, Nama pendek: {voice['ShortName']}, Bahasa: {voice['Locale']}")
+
+    def execute_ssh_command(self, textmessage: TextMessage, hostname, port, username, password, command):
+        ssh_client = paramiko.SSHClient()
+        ssh_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            ssh_client.connect(self.ssh_config["hostname"], self.ssh_config["port"], username=self.ssh_config["username"], password=self.ssh_config["password"])
+            stdin, stdout, stderr = ssh_client.exec_command(command)
+            output = stdout.read().decode()
+            error = stderr.read().decode()
+            if error:
+                print(f"Error: {error}")
+            else:
+                print(f"Output: {output}")
+                sender_id = textmessage.nFromUserID
+                user = self.getUser(sender_id)
+                self.privateMessage(textmessage.nFromUserID, output)
+        except Exception as e:
+            print(f"SSH connection error: {e}")
+        finally:
+            ssh_client.close()
+
+    def get_user_location(self, user_id):
+        user = self.getUser(user_id)
+        if user is None:
+            return None, None
+
+        ip_address = ttstr(user.szIPAddress)
+        base_url = f"http://ip-api.com/json/{ip_address}"
+        params = {
+            "fields": "status,message,country,city",
+        }
+
+        try:
+            response = requests.get(base_url, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+            if data.get("status") == "success":
+                country = data.get("country")
+                city = data.get("city")
+                return country, city
+            elif data.get("status") == "fail":
+                print(f"Error getting location: {data.get('message')} for IP: {ip_address}")
+                return None, None
+
+
+        except requests.exceptions.RequestException as e:
+            print(f"Error getting location: {e} for IP: {ip_address}")
+            return None, None
+
+    def get_weather(self, country_name, city):
+        base_url = "http://api.weatherapi.com/v1/forecast.json"
+        params = {
+            "key": self.weather_config,
+            "q": f"{city}, {country_name}",
+            "days": 1
+        }
+
+        try:
+            response = requests.get(base_url, params=params)
+            response.raise_for_status()
+
+            data = response.json()
+            current = data["current"]
+            forecast = data["forecast"]["forecastday"][0]["day"]
+            current_time_str = data["location"]["localtime"]
+            current_time = datetime.strptime(current_time_str, "%Y-%m-%d %H:%M")
+            current_hour = current_time.hour
+            forecast_hour = data["forecast"]["forecastday"][0]["hour"][current_hour]
+
+            temperature = current["temp_c"]
+            condition = current["condition"]["text"]
+            feels_like = current["feelslike_c"]
+            wind_speed = current["wind_kph"]
+            cloudiness = current["cloud"]
+            humidity = current["humidity"]
+            time=data["location"]["localtime"]
+            visibility=current["vis_km"]
+            precip_mm = current["precip_mm"]
+            windchill_c = forecast_hour["windchill_c"]
+            chance_of_rain = forecast["daily_chance_of_rain"]
+            gust_kph = current["gust_kph"]
+
+            return f"Cuaca saat ini di {city}, {country_name} adalah {temperature}\u00B0C, {condition}. \nSuhu yang dirasakan {feels_like} derajat C, kecepatan angin {wind_speed} kilometer per jam, hembusan angin {gust_kph} kilometer per jam, angin dingin {windchill_c}\u00B0C, curah hujan {precip_mm} mm, \nKeawanan {cloudiness}%. Kemungkinan hujan {chance_of_rain}%, dan jarak pandang mencapai {visibility} kilometer. Kelembapan {humidity}%, \nWaktu saat ini {time}."
+        except requests.exceptions.RequestException as e:
+            return f"Gagal mengambil data cuaca: {e}"
+        except KeyError as e:
+            print(f"KeyError in get_weather: {e}. Check API response:")
+            print(data)
+            return "Maaf: Data cuaca yang diterima tidak valid."
+
+    def handle_private_channel(self, textmessage: TextMessage):
+        try:
+            _, second_name = ttstr(textmessage.szMessage).split(" ", 1)
+            sender = self.getUser(textmessage.nFromUserID)
+            sender_name = sender.szNickname
+
+            if second_name:
+                self.create_private_channel(sender_name, second_name)
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Tolong tulis nama pengguna.")
+
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /private <nama_kedua>")
+
+    def create_private_channel(self, sender_name, second_name):
+        """Creates a private channel for two users."""
+        sender_name=ttstr(sender_name)
+        with self.private_channel_lock:
+            for users in self.private_channels.keys():
+                if sender_name in users or second_name in users:
+                    self.privateMessage(self.getUserByName(sender_name).nUserID, f"Kamu atau {second_name} sudah ada di channel pribadi.")
+                    return
+
+            password = self.generate_password()
+
+            channel = Channel()
+            channel.nParentID = self.getRootChannelID()
+            channel.szName = ttstr(f"Private Channel for {sender_name} and {second_name}")
+            channel.szPassword = ttstr(password)
+            channel.bPassword = True
+            channel.uChannelType = ChannelType.CHANNEL_HIDDEN
+            channel.nMaxUsers = 2
+            channel.audiocodec.nCodec = Codec.OPUS_CODEC
+            channel.audiocodec.opus.nBitRate = 96000
+            channel.audiocodec.u.opus.nSampleRate = 48000
+            channel.audiocodec.u.opus.nChannels = 2
+            channel.audiocodec.opus.nFrameSizeMSec = 20
+            channel.audiocodec.u.opus.nTxIntervalMSec = 20
+            channel.audiocodec.u.opus.nApplication = OPUS_APPLICATION_VOIP
+
+            sender_user_id = self.getUserByName(sender_name).nUserID
+            try:
+                second_user_id = self.getUserByName(second_name).nUserID
+            except:
+                self.privateMessage(sender_user_id, f"Pengguna {second_name} tidak ditemukan.")
+                return
+
+            self.doMakeChannel(channel)
+
+            self.private_channels[(sender_name, second_name)] = channel
+            self.private_channels[(second_name, sender_name)] = channel 
+
+            channel_id=self.getChannelIDFromPath(ttstr(f"/Private Channel for {sender_name} and {second_name}"))
+
+            self.privateMessage(sender_user_id, f"Kata sandi channel pribadi: {password}")
+            self.privateMessage(second_user_id, f"Kata sandi channel pribadi: {password}")
+            while True:
+                channel_id=self.getChannelIDFromPath(ttstr(f"/Private Channel for {sender_name} and {second_name}"))
+                if channel_id==0:
+                    continue
+                else:
+                    break
+            self.doMoveUser(sender_user_id, channel_id)
+            self.doMoveUser(second_user_id, channel_id)
+            self.doChannelOp(sender_user_id, channel_id, bMakeOperator=True)
+            self.doChannelOp(second_user_id, channel_id, bMakeOperator=True)
+
+    def onCmdChannelNew(self, channel: Channel):
+        blacklist = load_blacklist("blacklist.txt")
+        pattern = r"\b(" + "|".join(blacklist) + r")\b"
+
+        if re.search(pattern, ttstr(channel.szName), re.IGNORECASE) or re.search(pattern, ttstr(channel.szTopic), re.IGNORECASE):
+            self.doRemoveChannel(channel.nChannelID)
+            return
+
+    def handle_who_command(self, user_id):
+        if user_id not in self.user_ip_info:
+            users = self.getServerUsers()
+            for user in users:
+                current_user_id = user.nUserID
+                if current_user_id not in self.user_ip_info:
+                    country, city = self.get_user_location(current_user_id)
+                    if country and city:
+                        self.user_ip_info[current_user_id] = {
+                            "country": country,
+                            "city": city,
+                        }
+                    else:
+                        print(f"Cannot identify country and city for user ID: {current_user_id}")
+
+        if user_id in self.user_ip_info:
+            user_country = self.user_ip_info[user_id]["country"]
+            count = 0
+            for info in self.user_ip_info.values():
+                if info["country"] == user_country:
+                    count += 1
+            if count == 1:
+                self.privateMessage(user_id, f"Kamu satu-satunya dari {user_country}.")
+            else:
+                self.privateMessage(user_id, f"Ada {count} pengguna dari {user_country}.")
+        else:
+            self.privateMessage(user_id, "Maaf, info negaramu tidak tersedia.")
+
+    def handle_whoall_command(self, user_id):
+        if not self.user_ip_info:
+            users = self.getServerUsers()
+            for user in users:
+                current_user_id = user.nUserID
+                if current_user_id not in self.user_ip_info:
+                    country, city = self.get_user_location(current_user_id)
+                    if country and city:
+                        self.user_ip_info[current_user_id] = {
+                            "country": country,
+                            "city": city,
+                        }
+                    else:
+                        print(f"Cannot identify country and city for user ID: {current_user_id}")
+
+        country_counts = {}
+        for info in self.user_ip_info.values():
+            country = info["country"]
+            if country in country_counts:
+                country_counts[country] += 1
+            else:
+                country_counts[country] = 1
+
+        if country_counts:
+            message = "Saat ini: "
+            for country, count in country_counts.items():
+                message += f"Ada {count} pengguna dari {country}, "
+            self.privateMessage(user_id, message[:-2])
+        else:
+            self.privateMessage(user_id, "Tidak ada info negara untuk para pengguna.")
+
+    def handle_download_command(self, textmessage: TextMessage):
+        user_id = textmessage.nFromUserID
+        user=self.getUser(user_id)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        try:
+            _, link = ttstr(textmessage.szMessage).split(" ", 1)
+            threading.Thread(target=self._download_and_upload, args=(user_id, link)).start()
+
+        except ValueError:
+            if self.player.current_link is not None:
+                threading.Thread(target=self._download_and_upload, args=(user_id, self.player.current_link)).start()
+                self.privateMessage(user_id, f"Mengunduh: {self.player.media_title}")
+            else:
+                self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /dl <tautan_youtube>")
+
+    def _download_and_upload(self, user_id, link):
+        """Downloads and uploads the audio file in a separate thread."""
+        self.download_in_progress = True
+        self.privateMessage(user_id, "Mengunduh audio. Mohon tunggu ya...")
+
+        try:
+            ydl_opts = {
+                'format': 'bestaudio[ext=m4a]/bestaudio/best',
+                'outtmpl': os.path.join("files", "%(title)s.%(ext)s"),
+                "username": "oauth2",
+                "password": "''",
+            }
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([link])
+
+            audio_info = ydl.extract_info(link, download=False)
+            filename = ydl.prepare_filename(audio_info)
+
+            channel_id = self.getUser(user_id).nChannelID
+            self.doSendFile(channel_id, ttstr(filename))
+            filename_only = os.path.basename(filename)
+
+            self.privateMessage(user_id, f"Berkas {filename_only} berhasil diunduh. Mengunggah ke server...")
+            if self.bot_config['video_deletion_timer'] != 0:
+                self.upload_timers[filename] = threading.Timer(self.bot_config['video_deletion_timer'] * 60, self.delete_uploaded_file, args=(filename, channel_id))
+                self.upload_timers[filename].start()
+
+        except Exception as e:
+            self.privateMessage(user_id, f"Gagal mengunduh atau mengunggah: {str(e)}")
+
+        finally:
+            self.download_in_progress = False
+
+    def delete_uploaded_file(self, filename, channel_id):
+        """Deletes the uploaded audio file after 10 minutes."""
+        try:
+            os.remove(filename)
+            file_id = self.get_file_id_by_name(channel_id, os.path.basename(filename)) 
+            if file_id:
+                self.doDeleteFile(channel_id, file_id) 
+            del self.upload_timers[filename]
+        except Exception as e:
+            print(f"Error deleting file: {str(e)}")
+
+    def get_file_id_by_name(self, channel_id, filename):
+        """Gets the file ID from the TeamTalk server based on filename."""
+        files = self.getChannelFiles(channel_id)
+        for file in files:
+            if ttstr(file.szFileName) == filename:
+                return file.nFileID
+        return None
+
+    def handle_play(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        try:
+            _, link = ttstr(textmessage.szMessage).split(" ", 1)
+            self.player.current_link=link
+            self.enableVoiceTransmission(True)
+            self.player.play_stream(link)
+            self.send_message(f"{ttstr(user.szNickname)} meminta memutar dari tautan")
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
+
+    def handle_youtube_search(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        if self.player.is_playing is True:
+            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
+            return
+
+        try:
+            _, query = ttstr(textmessage.szMessage).split(" ", 1)
+            self.privateMessage(textmessage.nFromUserID, "Mencari...")
+
+            def search_callback(results):
+                if results:
+                    self.player.search_results = results
+                    self.player.current_search_index = 0
+                    first_video_link = self.player.search_results[self.player.current_search_index]['link']
+                    first_video_title = self.player.search_results[self.player.current_search_index]['title']
+                    self.player.current_link=first_video_link
+                    self.enableVoiceTransmission(True)
+                    self.player.play_stream(first_video_link)
+                    self.send_message(f"{ttstr(user.szNickname)} meminta memutar: {first_video_title} \U0001f3b5")
+                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
+                else:
+                    self.send_message(f"Tidak ada hasil untuk '{query}'.")
+
+            self.player.search_youtube(query, callback=search_callback)
+
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
+
+    def handle_next_track(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        def play_next_track():
+            if self.player.search_results:
+                if self.player.current_search_index < len(self.player.search_results) - 1:
+                    self.loading_new_track = True
+                    self.player.current_search_index += 1
+                    next_video_link = self.player.search_results[self.player.current_search_index]['link']
+                    next_video_title = self.player.search_results[self.player.current_search_index]['title']
+                    self.player.current_link=next_video_link
+                    self.player.stop()
+                    self.enableVoiceTransmission(True)
+                    self.player.play_stream(next_video_link)
+                    self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
+                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_video_title} \U0001f3b5"))
+                    self.loading_new_track = False
+                else:
+                    self.privateMessage(textmessage.nFromUserID, "Kamu sudah sampai di akhir hasil pencarian.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar.")
+
+        threading.Thread(target=play_next_track).start() # Start in a separate thread
+
+    def handle_previous_track(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        def play_previous_track():
+            if self.player.search_results:
+                if self.player.current_search_index > 0:
+                    self.loading_new_track = True
+                    self.player.current_search_index -= 1
+                    previous_video_link = self.player.search_results[self.player.current_search_index]['link']
+                    previous_video_title = self.player.search_results[self.player.current_search_index]['title']
+                    self.player.current_link=previous_video_link
+                    self.player.stop()
+                    self.enableVoiceTransmission(True)
+                    self.player.play_stream(previous_video_link)
+                    self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
+                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {previous_video_title} \U0001f3b5"))
+                    self.loading_new_track = False
+                else:
+                    self.privateMessage(textmessage.nFromUserID, "Kamu sudah ada di awal hasil pencarian.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar.")
+
+        threading.Thread(target=play_previous_track).start()
+
+    def handle_stop(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        self.stopStreamingMediaFileToChannel()
+        if self.player.is_playing==True:
+            self.player.stop()
+            self.player.current_link=None
+            self.player.search_results = {}
+            self.player.current_search_index = 0
+            self.enableVoiceTransmission(False)
+            self.send_message(f"{ttstr(user.szNickname)} stopped the playback")
+            if self.bot_config['status_message'] is not None:
+                self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
+            else:
+                self.doChangeStatus(self.bot_config['gender'], ttstr(""))
+        else:
+            self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar")
+
+    def handle_change_volume(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        try:
+            _, volume = ttstr(textmessage.szMessage).split(" ", 1)
+            volume=int(volume)
+            if volume != int(self.player.volume):
+                if volume > self.playback_config['max_volume']:
+                    self.privateMessage(textmessage.nFromUserID, f"Volume maksimal yang diizinkan adalah {self.playback_config['max_volume']}")
+                else:
+                    self.player.volume=volume
+                    self.send_message(f"{ttstr(user.szNickname)} has changed the volume to {int(self.player.volume)}")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Ini sudah volume yang diatur")
+        except (ValueError, IndexError):
+            self.privateMessage(textmessage.nFromUserID, f"Volume saat ini adalah {int(self.player.volume)}")
+
+    def handle_seek_forward(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        if self.player.is_playing==False:
+            self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar")
+            return
+
+        try:
+            _, amount = ttstr(textmessage.szMessage).split(" ", 1)
+            amount=int(amount)
+            self.player.seek_forward(amount)
+        except ValueError:
+            self.player.seek_forward(self.playback_config['seek_step'])
+
+    def handle_seek_back(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        if self.player.is_playing==False:
+            self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar")
+            return
+
+        try:
+            _, amount = ttstr(textmessage.szMessage).split(" ", 1)
+            amount=int(amount)
+            self.player.seek_back(amount)
+        except ValueError:
+            self.player.seek_back(self.playback_config['seek_step'])
+
+    def handle_pause(self, textmessage: TextMessage):
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        title=self.player.media_title
+        if self.player.playback_time is None:
+            self.privateMessage(textmessage.nFromUserID, "Maaf, tidak ada yang bisa dijeda.")
+            return
+        elif self.player.is_playing==True and self.player.pause == False:
+            self.player.pause_stream()
+            self.enableVoiceTransmission(False)
+            self.send_message(f"{ttstr(user.szNickname)} paused the playback")
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Paused: {title}"))
+        elif self.player.pause == True:
+            self.enableVoiceTransmission(True)
+            self.player.pause=False
+            # self.player.is_playing=True
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {title} 🎵"))
+
+    def get_video_link(self, textmessage: TextMessage):
+        if self.player.current_link is None or not self.player.current_link.startswith("http"):
+            self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar")
+            return
+        else:
+            self.privateMessage(textmessage.nFromUserID, self.player.current_link)
+
+    def on_playback_end(self):
+        """Callback function to be called when playback ends."""
+        if self.loading_new_track:
+            return
+
+        self.enableVoiceTransmission(False)  
+        if self.bot_config['status_message'] is not None:
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
+        else:
+            self.doChangeStatus(self.bot_config['gender'], ttstr(""))
+
+    def get_duration(self, textmessage: TextMessage):
+        if self.player.is_playing is False:
+            self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar")
+            return
+
+        elapsed_time=self.player.playback_time
+        remaining_time=self.player.duration - self.player.playback_time
+        self.privateMessage(textmessage.nFromUserID, f"Durasi total: {self.player.format_time(self.player.duration)}. Waktu berjalan: {self.player.format_time(elapsed_time)}. Sisa waktu: {self.player.format_time(remaining_time)}")
+
+    def handle_recent_history(self, textmessage: TextMessage):
+        """Sends the recent history to the user in chunks of 4."""
+        history_str = self.player.get_recent_history()
+        history_lines = history_str.splitlines()
+        for i in range(0, len(history_lines), 4):
+            chunk = "\n".join(history_lines[i:i + 4])
+            self.privateMessage(textmessage.nFromUserID, chunk)
+
+    def handle_play_from_history(self, textmessage: TextMessage):
+        """Plays a video from the history based on user input."""
+        user=self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        try:
+            _, index_str = ttstr(textmessage.szMessage).split(" ", 1)
+            index = int(index_str)
+            self.enableVoiceTransmission(True)
+            result = self.player.play_from_history(index)
+            self.send_message(f"{ttstr(user.szNickname)} meminta memutar {self.player.media_title} dari riwayat \U0001f3b5")
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player.media_title}"))
+        except (ValueError, IndexError):
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /r <nomor>")
+
+    def handle_notify_command(self, textmessage: TextMessage):
+        """Handles the /notify command."""
+        try:
+            message = ttstr(textmessage.szMessage).split("/notify ", 1)[1]
+            last_space_index = message.rfind(" ")
+            nickname = message[:last_space_index]  # Nickname is before the last space
+            telegram_chat_id = message[last_space_index + 1:]  # Chat ID is after the last space
+
+            self.notifications[nickname] = {
+                "user_id": textmessage.nFromUserID,
+                "telegram_chat_id": telegram_chat_id
+            }
+
+            self.privateMessage(textmessage.nFromUserID, f"Oke. Kamu akan diberi tahu saat {nickname} masuk ke server.")
+
+        except (ValueError, IndexError):
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /notify <nama_panggilan> <id_chat_telegram>")
+
+    def handle_unotify_command(self, textmessage: TextMessage):
+        try:
+            message = ttstr(textmessage.szMessage).split("/unotify ", 1)[1]
+            last_space_index = message.rfind(" ")
+            username = message[:last_space_index]
+            telegram_chat_id = message[last_space_index + 1:]
+
+            self.username_notifications[username] = {  # Add to dictionary
+                "user_id": textmessage.nFromUserID,
+                "telegram_chat_id": telegram_chat_id
+            }
+
+            self.privateMessage(textmessage.nFromUserID, f"Oke. Kamu akan diberi tahu saat {username} masuk ke server.")
+
+        except (ValueError, IndexError):
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /unotify <nama_pengguna> <id_chat_telegram>")
+
+    def handle_tell_command(self, textmessage: TextMessage):
+        try:
+            _, target_username, *message_parts = ttstr(textmessage.szMessage).split(" ", 2)
+            message = " ".join(message_parts)
+            username = ttstr(textmessage.szFromUsername).lower()
+            nickname = ttstr(self.getUser(textmessage.nFromUserID).szNickname)
+            sender_ip = ttstr(self.getUser(textmessage.nFromUserID).szIPAddress)
+
+            if target_username in self.user_messages:
+                for sender_data in self.user_messages[target_username]:
+                    if (sender_data["ip"] == sender_ip or
+                        (sender_data["username"] == sender_username and sender_username not in ("guest", self.accounts_config['custom_username'])) or
+                        sender_data["nickname"] == sender_nickname):
+                        self.privateMessage(textmessage.nFromUserID, f"Kamu sudah punya pesan tertunda untuk {target_username}.")
+                        return
+
+            if target_username not in self.user_messages:
+                self.user_messages[target_username] = []
+            self.user_messages[target_username].append({
+                "sender_username": username if username not in ("guest", self.accounts_config['custom_username']) else None,
+                "sender_nickname": nickname,
+                "ip": sender_ip,
+                "message": message
+            })
+
+            self.privateMessage(textmessage.nFromUserID, f"Pesanmu untuk {target_username} sudah disimpan. Pesan akan disampaikan saat dia masuk.")
+
+        except (ValueError, IndexError):
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /pm <nama_pengguna> <pesan>")
+
+    def handle_messages_command(self, textmessage: TextMessage):
+        """Handles the /messages command to display pending messages."""
+        username = ttstr(textmessage.szFromUsername)
+        nickname = ttstr(self.getUser(textmessage.nFromUserID).szNickname)
+        sender_ip = ttstr(self.getUser(textmessage.nFromUserID).szIPAddress)
+
+        messages_found = False
+
+        for target_username, messages in self.user_messages.items():
+            for sender_data in messages:
+                if username not in ("guest", self.accounts_config['custom_username']):
+                    if (sender_data.get("sender_username") == username and
+                        sender_data.get("sender_nickname") == nickname):
+                        self.privateMessage(textmessage.nFromUserID, 
+                                             f"Pesan tertunda. Untuk: {sender_data['sender_username']} ({sender_data['sender_nickname']}): {sender_data['message']}")
+                        messages_found = True
+                else:
+                    if sender_data["sender_nickname"] == nickname and sender_data["ip"] == sender_ip:
+                        self.privateMessage(textmessage.nFromUserID, 
+                                             f"Pesan tertunda. Untuk:  {sender_data.get('sender_username', 'Pengguna Tidak Dikenal')} ({sender_data['sender_nickname']}): {sender_data['message']}")
+                        messages_found = True
+
+        if not messages_found:
+            self.privateMessage(textmessage.nFromUserID, "Kamu tidak punya pesan tertunda.")
+
+    def handle_users_command(self, textmessage: TextMessage):
+        """Handles the /users command to list online users."""
+        recipient_id = textmessage.nFromUserID
+        users = self.getServerUsers()
+
+        for user in users:
+            user_id = user.nUserID
+            if user_id == self.getMyUserID():
+                continue
+
+            if user_id not in self.user_ip_info:
+                country, city = self.get_user_location(user_id)
+                if country and city:
+                    self.user_ip_info[user_id] = {
+                        "country": country,
+                        "city": city,
+                    }
+                else:
+                    print(f"Cannot identify country and city for user ID: {user_id}")
+                    self.user_ip_info[user_id] = {"country": "Unknown", "city": "Unknown"}
+
+            country_name = self.user_ip_info[user_id]["country"]
+            nickname = ttstr(user.szNickname)
+            username = ttstr(user.szUsername)
+            status_message = ttstr(user.szStatusMsg)
+            type='Administrator' if user.uUserType==UserType.USERTYPE_ADMIN else "Pengguna"
+
+            user_info = f"Nama panggilan: {nickname}\nNama pengguna: {username}\nTipe: {type}\nDari: {country_name}\nStatus: {status_message}"
+            self.privateMessage(recipient_id, user_info)
+
+    def handle_new_account_command(self, textmessage: TextMessage):
+        try:
+            message = ttstr(textmessage.szMessage).strip()
+            if not (message.startswith("/new <") and message.endswith(">")):
+                self.privateMessage(textmessage.nFromUserID, "Format perintah tidak valid. Cara pakai: /new <nama_pengguna> <kata_sandi> <hak>")
+                return
+
+            parts = message[6:-1].split("> <")
+            if len(parts) == 2:
+                username = parts[0].strip()
+                password = parts[1].strip()
+                rights = []
+            elif len(parts) == 3:
+                username = parts[0].strip()
+                password = parts[1].strip()
+                rights_str = parts[2].strip()
+                rights = [int(r) for r in rights_str.split()]
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Format perintah tidak valid. Cara pakai: /new <nama_pengguna> <kata_sandi> [<hak>]")
+                return
+
+            account = UserAccount()
+            account.szUsername = ttstr(username)
+            account.szPassword = ttstr(password)
+            account.uUserType = UserType.USERTYPE_DEFAULT
+            account.uUserRights = self.account_creator.calculate_user_rights(rights)
+
+            self.doNewUserAccount(account)
+            self.privateMessage(textmessage.nFromUserID, f"Akun '{username}' berhasil dibuat.")
+
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Format perintah tidak valid. Cara pakai: /new <nama_pengguna> <kata_sandi> <hak>")
+
+    def onUserAccount(self, useraccount: UserAccount):
+        username = ttstr(useraccount.szUsername)
+        user_type = useraccount.uUserType
+
+        if username == self.last_command_sender_username:
+            user = self.getUserByUsername(ttstr(username))  # Get the User object
+            if user:
+                nickname = ttstr(user.szNickname)
+                ip_address = ttstr(user.szIPAddress)
+                status_message = ttstr(user.szStatusMsg)
+                password = ttstr(useraccount.szPassword)
+
+                info_message = (
+                    f"Info Pengguna:\n"
+                    f"  Nama panggilan: {nickname}\n"
+                    f"  Nama pengguna: {username}\n"
+                    f"  Kata sandi: {password}\n"  # Handle password securely
+                    f"  Alamat IP: {ip_address}\n"
+                    f"  Pesan status: {status_message}"
+                )
+                self.privateMessage(self.last_command_sender_id, info_message)
+                self.last_command_sender_id = None
+                self.last_command_sender_username = None
+
+    def handle_admin_commands(self, textmessage: TextMessage):
+        username = ttstr(textmessage.szFromUsername)
+        user=self.getUser(textmessage.nFromUserID)
+        user_ip=ttstr(user.szIPAddress)
+        if username.lower() in [u.strip().lower() for u in self.accounts_config["authorized_users"]]:
+            if textmessage.szMessage == ttstr("/reboot"):
+                if user_ip in self.ssh_config['allowed_ips']:
+                    self.send_broadcast_message("Perhatian, server sedang dimulai ulang...")
+                    self.execute_ssh_command(textmessage, self.ssh_config["hostname"], self.ssh_config["port"], self.ssh_config["username"], self.ssh_config["password"], "reboot")
+                else:
+                    self.privateMessage(textmessage.nFromUserID, "Tidak diizinkan")
+            elif textmessage.szMessage.startswith(ttstr("/exec")):
+                if user_ip in self.ssh_config['allowed_ips']:
+                    command = ttstr(textmessage.szMessage).split("/exec ", 1)[1]
+                    self.execute_ssh_command(textmessage, self.ssh_config["hostname"], self.ssh_config["port"], self.ssh_config["username"], self.ssh_config["password"], command)
+                else:
+                    self.privateMessage(textmessage.nFromUserID, "Tidak diizinkan")
+            elif textmessage.szMessage.lower().startswith(ttstr("/db ")):
+                self.handle_duration_ban(textmessage, BanType.BANTYPE_IPADDR)
+            elif textmessage.szMessage.lower().startswith(ttstr("/udb ")):
+                self.handle_duration_ban(textmessage, BanType.BANTYPE_USERNAME)
+            elif textmessage.szMessage.lower().startswith(ttstr("/dk ")):
+                self.handle_duration_kick(textmessage)
+            elif textmessage.szMessage.lower().startswith(ttstr("/b ")):
+                self.handle_admin_broadcast(textmessage)
+            elif textmessage.szMessage.lower() == ttstr("/clear"):
+                self.handle_clear_command(textmessage)
+            elif textmessage.szMessage.lower().startswith(ttstr("/clear ")):
+                self.handle_clear_command(textmessage)
+            elif textmessage.szMessage.lower().startswith(ttstr("/jail ")):
+                self.handle_jail_command(textmessage)
+            elif textmessage.szMessage.lower().startswith(ttstr("/unjail ")):
+                self.handle_unjail_command(textmessage)
+            elif textmessage.szMessage.startswith(ttstr("/cn ")):
+                self.handle_change_name_command(textmessage)
+            elif textmessage.szMessage == ttstr("/save"):
+                self.save_bot_config(textmessage)
+            elif textmessage.szMessage == ttstr("/jails"):
+                self.handle_jails_command(textmessage)
+            elif textmessage.szMessage.startswith(ttstr("/cs ")):
+                self.handle_change_status(textmessage)
+            elif textmessage.szMessage.startswith(ttstr("/cg ")):
+                self.handle_change_gender(textmessage)
+            elif textmessage.szMessage.startswith(ttstr("/new")) and textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                self.handle_new_account_command(textmessage)
+        else:
+            self.privateMessage(textmessage.nFromUserID, "Tidak diizinkan")
+
+    def handle_duration_kick(self, textmessage: TextMessage):
+        try:
+            _, *message_parts = ttstr(textmessage.szMessage).split(" ", 1)
+            last_space_index = message_parts[0].rfind(" ")
+
+            if last_space_index != -1:
+                nickname = message_parts[0][:last_space_index].strip()
+                duration_str = message_parts[0][last_space_index + 1:].strip()
+            else:
+                nickname = message_parts[0].strip()
+                duration_str = ""
+            duration_seconds = self.parse_duration_string(duration_str)
+
+            user = self.getUserByName(nickname)
+            if user is not None:
+                self.kick_user(user.nUserID)
+                self.send_message(f"{ttstr(user.szNickname)} ditendang selama {duration_str}.", self.getMyChannelID())
+                user_data = (
+                    ttstr(user.szNickname),
+                    ttstr(user.szIPAddress),
+                    ttstr(user.szUsername) if ttstr(user.szUsername) != "guest" and ttstr(user.szUsername) != self.accounts_config['custom_username'] else None,
+                )
+
+                self.duration_kicks[user_data] = (duration_seconds, time.time() + duration_seconds)
+
+            else:
+                self.send_message(f"Pengguna '{nickname}' tidak ditemukan.", self.getMyChannelID())
+        except ValueError as e:
+            self.send_message(f"Format perintah tidak valid: {e}", self.getMyChannelID())
+
+    def handle_duration_ban(self, textmessage: TextMessage, ban_type: BanType):
+        try:
+            _, *message_parts = ttstr(textmessage.szMessage).split(" ", 1)
+            last_space_index = message_parts[0].rfind(" ")
+
+            if last_space_index != -1:
+                nickname = message_parts[0][:last_space_index].strip()
+                duration_str = message_parts[0][last_space_index + 1:].strip()
+            else:
+                nickname = message_parts[0].strip()
+                duration_str = ""
+            duration_seconds = self.parse_duration_string(duration_str)
+
+            user = self.getUserByName(nickname)
+            if user is not None:
+                if ban_type == BanType.BANTYPE_IPADDR:
+                    self.ban_user(user.nUserID, BanType.BANTYPE_IPADDR)
+                    self.send_message(f"{ttstr(user.szNickname)} diblokir selama {duration_str}.", self.getMyChannelID())
+                    Thread(target=self.remove_ban_after_duration, args=(user, duration_seconds, BanType.BANTYPE_IPADDR)).start() 
+                else:
+                    self.ban_user(user.nUserID, BanType.BANTYPE_USERNAME)
+                    self.send_message(f"{ttstr(user.szNickname)} diblokir selama {duration_str}.", self.getMyChannelID())
+                    Thread(target=self.remove_ban_after_duration, args=(user, duration_seconds, BanType.BANTYPE_USERNAME)).start()
+
+                self.kick_user(user.nUserID)
+
+            else:
+                self.send_message(f"Pengguna '{nickname}' tidak ditemukan.", self.getMyChannelID())
+        except ValueError as e:
+            self.send_message(f"Format perintah tidak valid: {e}", self.getMyChannelID())
+
+    def parse_duration_string(self, duration_str):
+        duration_parts = duration_str.split(":")
+        duration_seconds = 0
+        for part in duration_parts:
+            if part[-1] == "s":
+                duration_seconds += int(part[:-1])
+            elif part[-1] == "m":
+                duration_seconds += int(part[:-1]) * 60
+            elif part[-1] == "h":
+                duration_seconds += int(part[:-1]) * 3600
+            elif part[-1] == "d":
+                duration_seconds += int(part[:-1]) * 24 * 3600
+            elif part[-1] == "w":
+                duration_seconds += int(part[:-1]) * 7 * 24 * 3600
+            elif part[-1] == "mo":
+                duration_seconds += int(part[:-1]) * 30 * 24 * 3600
+            elif part[-1] == "y":
+                duration_seconds += int(part[:-1]) * 365 * 24 * 3600
+            else:
+                raise ValueError("Format durasi tidak valid")
+        return duration_seconds
+    
+    def remove_ban_after_duration(self, user: User, duration_seconds: int, ban_type: BanType):
+        time.sleep(duration_seconds)
+        if ban_type == BanType.BANTYPE_IPADDR:
+            self.doUnBanUser(user.szIPAddress, 0)
+            self.send_message(f"Blokir IP {ttstr(user.szNickname)} sudah dibuka.", self.getMyChannelID())
+        else:
+            banned_user = BannedUser()
+            banned_user.szUsername = user.szUsername
+            banned_user.uBanTypes=BanType.BANTYPE_USERNAME 
+            self.doUnbanUserEx(banned_user)
+            self.send_message(f"Blokir nama pengguna {ttstr(user.szNickname)} sudah dibuka.", self.getMyChannelID())
+
+    def handle_jail_command(self, textmessage: TextMessage):
+        try:
+            _, nickname = ttstr(textmessage.szMessage).split(" ", 1)
+            user = self.getUserByName(nickname)
+            if user is not None:
+                self.bot_config["jail_users"].append(ttstr(user.szUsername))
+                self.config_handler.save_bot_config(self.bot_config)
+
+                jail_channel_id = self.getChannelIDFromPath(ttstr(self.bot_config["jail_channel"]))
+                self.doMoveUser(user.nUserID, jail_channel_id)
+                self.send_message(f"{ttstr(user.szNickname)} sudah dipenjara.", self.getMyChannelID())
+            else:
+                self.privateMessage(textmessage.nFromUserID, f"Pengguna '{nickname}' tidak ditemukan.")
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /jail <nama_panggilan>")
+
+    def handle_unjail_command(self, textmessage: TextMessage):
+        try:
+            _, nickname = ttstr(textmessage.szMessage).split(" ", 1)
+            user = self.getUserByName(nickname)
+            if user is not None:
+                if ttstr(user.szUsername) in self.bot_config["jail_users"]:
+                    self.bot_config["jail_users"].remove(ttstr(user.szUsername))
+                self.config_handler.save_bot_config(self.bot_config)
+
+                root_channel_id = self.getRootChannelID()
+                self.doMoveUser(user.nUserID, root_channel_id)
+                self.send_message(f"{ttstr(user.szNickname)} sudah dibebaskan dari penjara.", self.getMyChannelID())
+            else:
+                self.privateMessage(textmessage.nFromUserID, f"Pengguna '{nickname}' tidak ditemukan.")
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /unjail <nama_panggilan>")
+
+    def handle_change_name_command(self, textmessage: TextMessage):
+        """Changes the bot's nickname."""
+        try:
+            _, new_name = ttstr(textmessage.szMessage).split(" ", 1)
+            if new_name:
+                self.bot_config["nickname"] = new_name
+                self.doChangeNickname(ttstr(new_name))
+                self.privateMessage(textmessage.nFromUserID, f"Nama bot diubah menjadi '{new_name}'.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Tolong tulis nama baru.")
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /cn <nama_baru>")
+
+    def handle_change_status(self, textmessage: TextMessage):
+        """Changes the bot's status message."""
+        try:
+            _, status_message = ttstr(textmessage.szMessage).split(" ", 1)
+            if status_message:
+                self.bot_config["status_message"] = status_message
+                self.doChangeStatus(self.bot_config['gender'], ttstr(status_message))
+                self.privateMessage(textmessage.nFromUserID, "Berhasil")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Tolong tulis pesan.")
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /cs <status_baru>")
+
+    def handle_change_gender(self, textmessage: TextMessage):
+        try:
+            _, gender_mode = ttstr(textmessage.szMessage).split(" ", 1)
+            if gender_mode =="m".lower():
+                self.bot_config["gender"] =0
+                self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
+                self.privateMessage(textmessage.nFromUserID, "Berhasil")
+            elif gender_mode =="f".lower():
+                self.bot_config["gender"] =256
+                self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
+                self.privateMessage(textmessage.nFromUserID, "Berhasil")
+            elif gender_mode =="n".lower():
+                self.bot_config["gender"] =4096
+                self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
+                self.privateMessage(textmessage.nFromUserID, "Berhasil")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Mode yang tersedia: m untuk laki-laki, f untuk perempuan, n untuk netral.")
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /cg gender. Mode yang tersedia: m untuk laki-laki, f untuk perempuan, n untuk netral.")
+
+    def save_bot_config(self, textmessage: TextMessage):
+        self.config_handler.save_bot_config(self.bot_config)
+        self.privateMessage(textmessage.nFromUserID, "Pengaturan bot tersimpan.")
+
+    def handle_jails_command(self, textmessage: TextMessage):
+        jailed_users = self.bot_config["jail_users"]
+        if jailed_users:
+            jailed_users_str = ", ".join(jailed_users)
+            self.privateMessage(textmessage.nFromUserID, f"Pengguna yang dipenjara: {jailed_users_str}")
+        else:
+            self.privateMessage(textmessage.nFromUserID, "Tidak ada pengguna yang sedang dipenjara.")
+
+    def handle_clear_command(self, textmessage: TextMessage):
+        """Clears bans and duration kicks."""
+        parts = ttstr(textmessage.szMessage).split(" ", 1)
+        if len(parts) == 2:
+            target = ttstr(parts[1])
+            self.clear_for_target(target)
+        else:
+            self.clear_all()
+
+    def clear_for_target(self, target):
+        """Clears bans and duration kicks for a specific user."""
+        # Try to unban by username
+        if target in self.banned_users:
+            self.unban_user(self.banned_users[target])
+            self.send_message(f"Cleared bans and duration kicks for {ttstr(target)}.", self.getMyChannelID())
+            return
+        if target in self.duration_kicks:
+            del self.duration_kicks[target]
+            self.send_message(f"Cleared duration kick for {ttstr(target)}.", self.getMyChannelID())
+            return
+        self.send_message(f"Target '{ttstr(target)}' not found.", self.getMyChannelID())
+
+    def clear_all(self):
+        """Clears all bans and duration kicks."""
+        # Make a copy of the keys before iterating
+        ban_keys = list(self.banned_users.keys()) 
+
+        for ban_key in ban_keys: 
+            try:
+                self.unban_user(self.banned_users[ban_key]) 
+                self.clear_kick_duration(self.banned_users[ban_key])
+            except KeyError as e:
+                print(f"KeyError during clear_all: {e}")
+
+        self.duration_kicks.clear()
+        self.send_message(f"Cleared all bans and duration kicks.", self.getMyChannelID())
+
+    def unban_user(self, banned_user):
+        """Unbans a user based on the stored banned_users dictionary."""
+        try:
+            if banned_user.uBanTypes == BanType.BANTYPE_IPADDR:
+                self.doUnBanUser(banned_user.szIPAddress, 0)
+                del self.banned_users[banned_user.szIPAddress]
+            elif banned_user.uBanTypes == BanType.BANTYPE_USERNAME:
+                self.doUnbanUserEx(banned_user)
+                del self.banned_users[banned_user.szUsername]
+        except:
+            print(f"Error during unban_user: {e}")
+
+    def clear_kick_duration(self, banned_user):
+        """Clears duration kicks for a user."""
+        try:
+            if ttstr(banned_user.szNickname) in self.duration_kicks:
+                del self.duration_kicks[banned_user.szNickname]
+        except KeyError as e:
+            print(f"KeyError during clear_kick_duration: {e}")
+
+    def handle_admin_broadcast(self, textmessage: TextMessage):
+        try:
+            message = ttstr(textmessage.szMessage).split("/b ", 1)[1]
+            self.send_broadcast_message(f"Pesan dari admin: {message}")
+        except:
+            pass
+
+    def getUserByName(self, nickname):
+        nickname = ttstr(nickname)
+        users = self.getServerUsers()
+        for user in users:
+            if user.szNickname.strip() == nickname:
+                return user
+        return None
+
+    def privateMessage(self, user_id, message_text):
+        message = TextMessage()
+        message.nMsgType = 1
+        message.nToUserID = user_id
+        message.nFromUserID = self.getMyUserID()
+        message.szMessage = ttstr(message_text)
+        self.doTextMessage(message)
+
+    def send_message(self, message_text, channel_id=None):
+        if channel_id is None:
+            channel_id=self.getMyChannelID()
+        message = TextMessage()
+        message.nMsgType = TextMsgType.MSGTYPE_CHANNEL
+        message.nChannelID = channel_id
+        message.szMessage = ttstr(message_text)
+        self.doTextMessage(message)
+
+    def is_vpn(self, ip_address):
+        base_url = f"http://ip-api.com/json/{ip_address}"
+        params = {
+            "fields": "status,message,country,countryCode,city,proxy",
+        }
+
+        try:
+            response = requests.get(base_url, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+            if data.get("status") == "success":
+                if data.get("proxy") and self.bot_config['vpn_detection']==True:
+                    return True
+                else:
+                    return False
+
+            elif data.get("status") == "fail":
+                 print(f"Error: {data.get('message')} for IP: {ip_address}")
+                 return False
+
+
+        except requests.exceptions.RequestException as e:
+            print(f"Error checking VPN status: {e} for IP: {ip_address}")
+            return False
+
+    def ban_user(self, user_id, ban_type=BanType.BANTYPE_USERNAME):
+        banned_user = BannedUser()
+        while True:
+            user = self.getUser(user_id)
+            if user is not None:
+                break
+            else:
+                continue
+        if ban_type == BanType.BANTYPE_IPADDR:
+            banned_user.szIPAddress = user.szIPAddress
+            self.banned_users[user.szIPAddress] = banned_user
+            banned_user.uBanTypes =BanType.BANTYPE_IPADDR
+        else:
+            if user.szUsername=='guest' or user.szUsername==self.accounts_config['custom_username']:
+                banned_user.szIPAddress = user.szIPAddress
+                self.banned_users[user.szIPAddress] = banned_user
+                banned_user.uBanTypes =BanType.BANTYPE_IPADDR
+            else:
+                banned_user.szUsername = user.szUsername
+                self.banned_users[user.szUsername] = banned_user
+                banned_user.uBanTypes =BanType.BANTYPE_USERNAME
+        self.doBan(banned_user)
+
+    def send_broadcast_message(self, message_text):
+        message = TextMessage()
+        message.nMsgType = TextMsgType.MSGTYPE_BROADCAST
+        message.szMessage = ttstr(message_text)
+        self.doTextMessage(message)
+
+    def kick_user(self, user_id):
+        user_channel_id = self.getUser(user_id).nChannelID
+        self.doKickUser(user_id, user_channel_id)
+        self.doKickUser(user_id, 0)
+
+    def send_broadcast_messages_at_intervals(self, messages, interval_minutes):
+        random.seed()
+        while True:
+            if self.bot_config["random_message_interval"] > 0:
+                message = random.choice(messages)
+                nickname = self.get_nicknames()
+
+                message = message.format(name=ttstr(nickname))
+
+                self.send_broadcast_message(message)
+
+                time.sleep(self.bot_config["random_message_interval"] * 60)
+
+    def get_nicknames(self):
+        online_users = self.getServerUsers()
+        if online_users:
+            random_user = random.choice(online_users)
+            return random_user.szNickname
+        else:
+            return None
+
+    def translate_and_send_message(self, textmessage):
+        self.translation_pool.submit(self._translate_and_send, textmessage)  # Submit task to the pool
+
+    def _translate_and_send(self, textmessage):
+        if textmessage.szMessage != self.last_translated_message:
+            try:
+                detected_lang = langdetect.detect(ttstr(textmessage.szMessage))
+                if detected_lang == self.target_lang:
+                    return  # Skip translation if the source language matches the target language
+
+                translated = GoogleTranslator(source=self.source_lang, target=self.target_lang).translate(ttstr(textmessage.szMessage))
+                self.send_message(f"{translated}")
+                self.last_translated_message = textmessage.szMessage
+            except ValueError as e:
+                self.send_message(f"Maaf: Bahasa tidak didukung ({e})")
+                self.auto_translate = False
+
+if __name__ == "__main__":
+    logging.basicConfig(filename='errors.log', level=logging.ERROR, 
+                        format='%(asctime)s - %(levelname)s - %(message)s')
+    bot = TTUtilities()
+
+    messages = load_messages("messages.txt")
+    message_thread = threading.Thread(target=bot.send_broadcast_messages_at_intervals, args=(messages, bot.bot_config["random_message_interval"]))
+    message_thread.start()
+
+    while True:
+        try:
+            bot.runEventLoop()
+        except Exception as e:
+            logging.exception(f"An error occured: {e}")

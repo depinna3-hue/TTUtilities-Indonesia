@@ -1,0 +1,35 @@
+class HelpCommands():
+    """Berisi semua perintah saat memakai /help"""
+    def __init__(self):
+        self.commands = {
+            "/weather": "Lihat cuaca saat ini untuk lokasimu atau pengguna tertentu. Cara pakai: /weather [nama panggilan]",
+            "/reboot": "Memulai ulang server (khusus yang diizinkan)",
+            "/exec": "Menjalankan perintah di server lewat SSH (khusus yang diizinkan). Cara pakai: /exec [perintah]",
+            "/search": "Mencari di Wikipedia dan menampilkan ringkasannya. Cara pakai: /search [yang dicari]",
+            "/file": "Mengunduh halaman Wikipedia sebagai file HTML. Cara pakai: /file [yang dicari]",
+            "/say": "Membuat bot membacakan teks yang diberikan. Cara pakai: /say [teks]",
+            "Note": "Kamu juga bisa pakai '  <teks> untuk TTS, sama seperti /say, biar lebih gampang",
+            "/t": "Mengaktifkan atau mematikan terjemahan otomatis untuk pesan channel. Cara pakai: /t <bahasa_asal> <bahasa_tujuan>",
+            "/pt": "Mengaktifkan atau mematikan mode terjemahan pribadi. Cara pakai: /pt <bahasa_asal> <bahasa_tujuan>",
+            "/voice voiceName": "Mengatur nama suara untuk text-to-speech.",
+            "/rate value": "Mengatur kecepatan suara, nilai dari -100 sampai 100.",
+            "/pitch value": "Mengatur nada suara, nilai dari -100 sampai 100.",
+            "/volume value": "Mengatur volume suara, nilai dari 0.1 sampai 1.0.",
+            "/get_voices langcode": "Menampilkan semua suara untuk bahasa tertentu, kalau tidak diisi: menampilkan semua suara yang tersedia untuk semua bahasa.",
+            "/ld": "Mengaktifkan atau mematikan deteksi bahasa.",
+            "/db name duration": "Khusus admin: Memblokir seseorang berdasarkan alamat IP untuk jangka waktu tertentu.",
+            "/udb name duration": "Khusus admin: Memblokir sebuah nama pengguna untuk jangka waktu tertentu.",
+            "/dk name duration": "Khusus admin: Menendang seseorang untuk jangka waktu tertentu.",
+            "/clear argument": "Khusus admin: Menghapus blokir atau tendangan berjangka untuk pengguna tertentu. Kalau dikirim tanpa argumen: Menghapus semua blokir dan tendangan berjangka.",
+            "/stop": "Khusus admin: Menghentikan streaming file suara.",
+            "/b message": "Khusus admin: Mengirim pesan siaran (broadcast) ke seluruh server.",
+            "/jail <name>": "Khusus pengguna yang diizinkan, Memasukkan seseorang ke daftar penjara dan memindahkannya ke channel penjara. Yang dimasukkan adalah nama pengguna, bukan nama panggilan.",
+            "/unjail <name>": "Khusus pengguna yang diizinkan. Mengeluarkan seseorang dari daftar penjara dan memindahkannya kembali ke channel utama",
+            "/jails": "Khusus admin: Menampilkan daftar pengguna yang ada di daftar penjara",
+            "/cn <new name": "Khusus admin: Mengganti nama bot.",
+            "/cs <status>": "Khusus admin: Mengganti pesan status",
+            "/cg mode": "Khusus admin: Mengganti jenis kelamin bot. Pilihan: m untuk laki-laki, f untuk perempuan, n untuk netral.",
+            "/private <name>": "Memindahkanmu dan satu orang lain ke channel pribadi yang tersembunyi dan tidak bisa dilihat siapa pun. Channel ini hanya untuk 2 pengguna dan akan dihapus setelah kalian berdua keluar dari server.",
+            "/save": "Khusus admin: Menyimpan konfigurasi kalau kamu sudah mengganti nama bot dan mau menyimpannya.",
+            "/help": "Menampilkan pesan bantuan ini."
+        }
