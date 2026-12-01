@@ -110,8 +110,9 @@ class TTUtilities(TeamTalk):
         self.check_for_updates()
         try:
             print("Initializing audio devices...")
-            self.initSoundInputDevice(self.playback_config['input_device'])
-            print("Audio devices Initialized.")
+            input_device_id = self._find_music_input_device()
+            ok = self.initSoundInputDevice(input_device_id)
+            print(f"Audio devices Initialized. Input device id={input_device_id}, ok={ok}.")
         except Exception as e:
             print("Error while initializing audio devices: {e}")
 
@@ -121,6 +122,32 @@ class TTUtilities(TeamTalk):
             print("Error, Please check your config file and try again, or recreate your config file by deleting existing file and then run the bot")
             input("Press Enter to quit...")
             sys.exit(1)
+
+    def _find_music_input_device(self):
+        """Pilih perangkat input suara untuk musik berdasarkan NAMA, bukan indeks.
+
+        Musik mpv diputar ke PulseAudio null sink, jadi TeamTalk harus
+        menangkap dari MONITOR null sink itu ("Monitor of Null Output").
+        Indeks hardcoded dari config (bawaan 14, dari mesin dev asli) TIDAK
+        ADA di container Railway — daftar perangkat di sana cuma 7 entri
+        (id 0,1,2,3,4,5,1978) dan monitor null sink itu id 5. Kalau pakai
+        indeks yang tidak ada, TeamTalk tidak menangkap apa-apa dan musik
+        tidak terdengar meski ekstraksi + mpv berhasil. Kalau monitor tidak
+        ketemu, fallback ke input_device dari config.
+        """
+        configured = self.playback_config.get('input_device')
+        try:
+            devices = self.getSoundDevices()
+            for dev in devices:
+                name = ttstr(dev.szDeviceName)
+                print(f"Sound device: id={dev.nDeviceID} name={name!r} inCh={dev.nMaxInputChannels} outCh={dev.nMaxOutputChannels}")
+                if dev.nMaxInputChannels > 0 and 'monitor' in name.lower():
+                    print(f"Music input device: {name!r} (id={dev.nDeviceID})")
+                    return dev.nDeviceID
+            print(f"No monitor input device found, falling back to configured input_device={configured}")
+        except Exception as e:
+            print(f"Could not enumerate sound devices ({e}), falling back to configured input_device={configured}")
+        return configured
 
     def generate_password(self, length=random.randint(15, 32)):
         """Generates a random password of specified length."""
