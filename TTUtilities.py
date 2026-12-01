@@ -107,6 +107,9 @@ class TTUtilities(TeamTalk):
         # selesai bot otomatis muter lagu berikutnya dari hasil pencarian,
         # jadi musiknya jalan terus dan lagunya ganti-ganti.
         self.autoplay = False
+        # Filter kata kasar: hitung pelanggaran per pengguna (user_id -> jumlah).
+        # Peringatan 1 dan 2, tendang pada pelanggaran ke-3.
+        self.badword_warnings = {}
 
         if self.teamtalk_license_config['license_name'] is not None and self.teamtalk_license_config['license_key'] is not None:
             TeamTalk5.setLicense(ttstr(self.teamtalk_license_config['license_name']), ttstr(self.teamtalk_license_config['license_key']))
@@ -576,16 +579,32 @@ class TTUtilities(TeamTalk):
         blacklist = load_blacklist("blacklist.txt")
         pattern = r"\b(" + "|".join(blacklist) + r")\b"
 
-        if re.search(pattern, ttstr(textmessage.szMessage), re.IGNORECASE):
-            streamer=TeamTalk5.VideoCodec()
-            streamer.nCodec=1
-            self.startStreamingMediaFileToChannel(ttstr(os.path.join("files", "blacklist.wav")), streamer)
-            if self.bot_config['blacklist_mode']==1:
-                self.kick_user(textmessage.nFromUserID)
+        if textmessage.nMsgType != TextMsgType.MSGTYPE_USER and re.search(pattern, ttstr(textmessage.szMessage), re.IGNORECASE):
+            # Filter kata kasar: bot sendiri dan admin dikecualikan.
+            sender_username = ttstr(textmessage.szFromUsername)
+            sender_is_admin = sender_username.lower() in [u.strip().lower() for u in self.accounts_config["authorized_users"]]
+            if textmessage.nFromUserID == self.getMyUserID() or sender_is_admin:
+                pass
             else:
-                self.ban_user(textmessage.nFromUserID)
-                self.kick_user(textmessage.nFromUserID)
-            return
+                # Aturan tiga kali: peringatan 1 dan 2, tendang pada yang ke-3.
+                sender_id = textmessage.nFromUserID
+                count = self.badword_warnings.get(sender_id, 0) + 1
+                self.badword_warnings[sender_id] = count
+                sender_nickname = ttstr(self.getUser(sender_id).szNickname) if self.getUser(sender_id) else sender_username
+                if count < 3:
+                    self.send_message(f"⚠️ {sender_nickname}, jangan pakai kata kasar di sini ya. Peringatan {count}/3 — kalau sampai 3 kali, kamu ditendang dari channel.")
+                    return
+                # Pelanggaran ke-3: tendang (mode 1) atau ban + tendang (mode 2).
+                self.badword_warnings[sender_id] = 0
+                streamer=TeamTalk5.VideoCodec()
+                streamer.nCodec=1
+                self.startStreamingMediaFileToChannel(ttstr(os.path.join("files", "blacklist.wav")), streamer)
+                if self.bot_config['blacklist_mode']==1:
+                    self.kick_user(textmessage.nFromUserID)
+                else:
+                    self.ban_user(textmessage.nFromUserID)
+                    self.kick_user(textmessage.nFromUserID)
+                return
 
         if textmessage.szMessage.startswith(ttstr("/weather")):
             command, *rest = ttstr(textmessage.szMessage).split(maxsplit=1)
