@@ -20,10 +20,42 @@ yang diubah di sini hanya perbaikan bug dan terjemahan, dengan gaya sapaan imut 
 3. **Bahasa Indonesia.** Semua pesan yang dilihat user diterjemahkan ke Bahasa Indonesia
    (gaya imut ala Nadia untuk sapaan). Tidak ada lagi pesan Inggris.
 4. **Cari lagu pakai yt-dlp.** Pencarian YouTube lama (`youtube-search-python`) sudah
-   rusak dan tidak menemukan apa-apa. Sekarang pencarian memakai `ytsearch` dari yt-dlp,
-   yang masih jalan. Perintahnya tetap `/p <judul lagu>`.
+   rusak dan tidak menemukan apa-apa. Sekarang pencarian memakai yt-dlp lewat URL
+   YouTube Music, dilengkapi `ytsearch` kalau hasilnya kurang dari 10. Perintahnya
+   tetap `/p <judul lagu>`.
 5. **Pengecualian `Stats`.** Robot `Stats` (sering login-logout tiap beberapa menit)
    dikecualikan dari broadcast lewat `TT_EXCLUDE_NICKNAMES=Stats`.
+
+## Fitur baru (1 Desember 2026)
+
+6. **Autoplay pakai picker berskor.** Autoplay (`/ap`) sekarang memilih lagu
+   berikutnya dengan sistem skor (contoh dari Alpha Music Bot): kandidat dikumpulkan
+   dari Mix lagu yang sedang diputar, Mix lagu terakhir, pencarian artis, dan
+   pencarian judul mirip, lalu diberi skor — artis yang baru diputar dipenalti,
+   bahasa yang beda dipenalti, artis yang sama/tetangga diberi bonus. Hanya lagu
+   dengan skor minimal 25 yang dipilih. Mode `/ap mix` (artis ganti-ganti, bawaan)
+   dan `/ap artist` (kebanyakan artis yang sama).
+7. **Gerbang lagu Topic (contoh dari Parekoy Music Bot).** Jalur YouTube Music hanya
+   menerima trek Topic resmi — video berita, tutorial, dan vlog tidak bisa masuk
+   lewat autoplay.
+8. **Riwayat anti-ulang 500 lagu.** Lagu yang sudah diputar disimpan di file
+   `autoplay_history.txt` (per server) dan tidak akan diputar ulang. Perintah
+   `lupakan` (PM atau `/lupakan` di channel) mengosongkan riwayat itu.
+9. **Pencarian diurutkan berdasarkan kecocokan.** Hasil pencarian sekarang diberi
+   skor kecocokan dengan kata yang dicari (judul + artis cocok, bonus lagu resmi,
+   penalti live/karaoke/cover) — lagu yang dicari jadi nomor satu dan langsung
+   diputar. Contoh: cari "putri gisella hari ini engkau di sana" langsung memutar
+   lagu Putri Gisella itu, bukan versi live ngamen.
+10. **Saringan video bukan-musik lengkap.** Judul hasil pencarian dan autoplay
+    disaring dari kata penanda bukan-musik (berita, tutorial, vlog, podcast,
+    karaoke, reaction, slowed/reverb, dan lain-lain) plus batas durasi 45–900 detik.
+11. **Konfirmasi selalu ke PM.** Jawaban perintah (termasuk "Autoplay NYALA/MATI")
+    selalu dikirim sebagai pesan pribadi ke pengirim, tidak pernah ke channel.
+    Pergantian lagu autoplay juga tidak diumumkan di channel kecuali `/umumkan`
+    dinyalakan (bawaan mati).
+12. **Filter kata kasar.** Pesan di channel yang mengandung kata kasar (daftar di
+    `blacklist.txt`, 201 kata) mendapat peringatan 1 dan 2, lalu ditendang pada
+    peringatan ke-3. Bot dan admin dikecualikan; pesan pribadi (PM) tidak disaring.
 
 ## Yang TIDAK ada di repo ini
 
