@@ -169,6 +169,40 @@ class Player(mpv.MPV):
                 # extractor YoutubeMusicSearchIE; yang ada cuma
                 # YoutubeMusicSearchURLIE untuk URL music.youtube.com).
                 # Kalau YouTube Music kosong/gagal, jatuh ke ytsearch biasa.
+                def _tambah_hasil(entries):
+                    # Masukkan entri pencarian ke results (lewati channel
+                    # & playlist, buang duplikat lagu yang sama).
+                    for entry in (entries or []):
+                        if not entry:
+                            continue
+                        # Lewati channel & playlist: hanya video yang bisa diputar.
+                        # ytsearch kadang mengembalikan channel sebagai hasil pertama
+                        # (mis. "putri gisella" -> channel PUTRIGISELLA); kalau
+                        # channel yang diputar, bot malah mengekstrak 42 video
+                        # satu-satu (7 menit) dan tetap tidak bunyi.
+                        if entry.get("_type") in ("channel", "playlist"):
+                            continue
+                        video_id = entry.get("id", "")
+                        link = (entry.get("webpage_url") or entry.get("url") or
+                                (f"https://www.youtube.com/watch?v={video_id}" if video_id else ""))
+                        if not link or "watch?v=" not in link:
+                            continue
+                        title = entry.get("title") or ""
+                        if link:
+                            # Hapus duplikat lagu: pencarian lagu spesifik sering
+                            # mengembalikan lagu YANG SAMA dari banyak pengunggah
+                            # dengan judul beda-beda ("Merayu Tuhan", "Merayu
+                            # Tuhan - Gisella (Official Video)", kompilasi
+                            # "WASIAT CINTAKU ... MERAYU TUHAN ...") — kalau
+                            # ikut semua, autoplay muter lagu yang sama
+                            # berulang-ulang. Bandingkan judul inti (tanpa kata
+                            # pengisi & isi kurung); lagu dianggap sama kalau
+                            # judul intinya sama atau saling terkandung.
+                            key = _song_key(title)
+                            if key and any(_same_song(title, prev) for prev in seen_titles):
+                                continue
+                            seen_titles.add(title)
+                            results.append({"title": title, "link": link})
                 info = None
                 try:
                     from urllib.parse import quote_plus
@@ -177,39 +211,23 @@ class Player(mpv.MPV):
                 except Exception as ytm_err:
                     print(f"[search] YouTube Music gagal ({ytm_err}); fallback ke ytsearch")
                     info = None
-                if not info or not info.get("entries"):
-                    info = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
-                for entry in (info.get("entries") or []):
-                    if not entry:
-                        continue
-                    # Lewati channel & playlist: hanya video yang bisa diputar.
-                    # ytsearch kadang mengembalikan channel sebagai hasil pertama
-                    # (mis. "putri gisella" -> channel PUTRIGISELLA); kalau
-                    # channel yang diputar, bot malah mengekstrak 42 video
-                    # satu-satu (7 menit) dan tetap tidak bunyi.
-                    if entry.get("_type") in ("channel", "playlist"):
-                        continue
-                    video_id = entry.get("id", "")
-                    link = (entry.get("webpage_url") or entry.get("url") or
-                            (f"https://www.youtube.com/watch?v={video_id}" if video_id else ""))
-                    if not link or "watch?v=" not in link:
-                        continue
-                    title = entry.get("title") or ""
-                    if link:
-                        # Hapus duplikat lagu: pencarian lagu spesifik sering
-                        # mengembalikan lagu YANG SAMA dari banyak pengunggah
-                        # dengan judul beda-beda ("Merayu Tuhan", "Merayu
-                        # Tuhan - Gisella (Official Video)", kompilasi
-                        # "WASIAT CINTAKU ... MERAYU TUHAN ...") — kalau
-                        # ikut semua, autoplay muter lagu yang sama
-                        # berulang-ulang. Bandingkan judul inti (tanpa kata
-                        # pengisi & isi kurung); lagu dianggap sama kalau
-                        # judul intinya sama atau saling terkandung.
-                        key = _song_key(title)
-                        if key and any(_same_song(title, prev) for prev in seen_titles):
-                            continue
-                        seen_titles.add(title)
-                        results.append({"title": title, "link": link})
+                if info and info.get("entries"):
+                    _tambah_hasil(info.get("entries"))
+                # YouTube Music cuma mengembalikan sedikit hasil (kadang
+                # cuma 6) — lagu aslinya bisa tidak masuk daftar (mis.
+                # cari "luruh cintaku sonia" cuma dapat 6, yang pertama
+                # malah cover Amanda Atilla, bukan lagu aslinya).
+                # Kalau hasilnya kurang dari 10, lengkapi dengan ytsearch
+                # biasa (20 hasil) supaya lagu aslinya punya peluang
+                # muncul; hasil YouTube Music tetap di depan, hasil
+                # ytsearch cuma tambahan di belakang.
+                if len(results) < 10:
+                    try:
+                        info2 = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
+                        if info2 and info2.get("entries"):
+                            _tambah_hasil(info2.get("entries"))
+                    except Exception as yt_err:
+                        print(f"[search] ytsearch tambahan gagal ({yt_err})")
             except Exception as e:
                 print(f"Error searching YouTube: {e}")
             if callback:
