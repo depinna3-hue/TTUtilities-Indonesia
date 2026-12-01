@@ -1,3 +1,4 @@
+import glob
 import mpv
 import os
 import threading
@@ -31,12 +32,27 @@ class Player(mpv.MPV):
         # lagu tidak pernah diputar. Ekstraksi memakai cookies (kalau ada)
         # supaya YouTube tidak memblokir dengan bot-check.
         self.ydl = yt_dlp.YoutubeDL({
-            'format': 'bestaudio[ext=m4a]/bestaudio/best', 
+            # Utamakan format file langsung (http/https, mis. m4a itag 140)
+            # supaya mpv menerima URL-nya; HLS (m3u8) jadi pilihan terakhir
+            # karena mpv pernah menolak URL manifest YouTube.
+            'format': 'bestaudio[ext=m4a][protocol^=http]/bestaudio[protocol^=http]/bestaudio/best',
             'noplaylist': True,
             'extract-audio': True,
             'audio-format': 'm4a',
             **_YDL_COOKIES,
         })
+        # Downloader untuk fallback: kalau mpv menolak memutar URL stream
+        # langsung (pernah terjadi: "Invalid value for mpv parameter" untuk
+        # URL YouTube), unduh dulu audionya ke file lokal lalu putar file
+        # itu — cara yang dipakai MediaStreamer dan terbukti jalan.
+        self.download_ydl = yt_dlp.YoutubeDL({
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
+            'noplaylist': True,
+            'quiet': True,
+            'outtmpl': '/tmp/ttutils-audio-%(id)s.%(ext)s',
+            **_YDL_COOKIES,
+        })
+        self._downloaded_file = None
         # Lightweight client used only for searching (flat extraction: no
         # per-video info fetch). youtube-search-python is unmaintained and
         # broken, so search goes through yt-dlp's ytsearch instead.
@@ -74,16 +90,45 @@ class Player(mpv.MPV):
         """Plays the audio stream using yt_dlp."""
         try:
             info = self.ydl.extract_info(link, download=False)
-            direct_link = info['url']  
+            direct_link = info['url']
             self.media_title = info['title']
+            print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
             self.is_playing = True
-            self.play(direct_link)
+            try:
+                self.play(direct_link)
+            except Exception as stream_err:
+                # mpv menolak URL stream-nya (mis. URL manifest/HLS YouTube):
+                # fallback ke unduh-dulu-putar-file-lokal.
+                print(f"[player] stream play gagal ({stream_err}); fallback: unduh dulu")
+                self._play_downloaded(link, info)
             self.current_link = link
-            self.observe_property('idle-active', self._on_idle_active) 
+            self.observe_property('idle-active', self._on_idle_active)
             self.add_to_recent_history(self.media_title, link)
 
         except Exception as e:
             print(f"Error playing stream: {e}")
+
+    def _play_downloaded(self, link, info):
+        """Unduh audio ke file lokal lalu putar file itu (fallback)."""
+        # Hapus file unduhan lagu sebelumnya supaya /tmp tidak penuh.
+        if self._downloaded_file and os.path.exists(self._downloaded_file):
+            try:
+                os.remove(self._downloaded_file)
+            except OSError:
+                pass
+            self._downloaded_file = None
+        self.download_ydl.download([link])
+        # Cari file hasil unduhan (ekstensi mengikuti format yang didapat).
+        video_id = info.get('id') or ''
+        candidates = sorted(glob.glob(f'/tmp/ttutils-audio-{video_id}.*'))
+        if not candidates:
+            candidates = sorted(glob.glob('/tmp/ttutils-audio-*'))
+        if not candidates:
+            raise RuntimeError('file audio hasil unduhan tidak ketemu')
+        local_file = candidates[-1]
+        self._downloaded_file = local_file
+        print(f"[player] memutar file lokal: {local_file}")
+        self.play(local_file)
 
     def pause_stream(self):
         self.pause=True
