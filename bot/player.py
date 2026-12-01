@@ -171,6 +171,13 @@ class Player(mpv.MPV):
             self.media_title = info['title']
             print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
             self.is_playing = True
+            # Catat waktu mulai + info lagu supaya kalau mpv gagal memuat
+            # stream-nya diam-diam (mis. YouTube 403 karena mpv tidak
+            # mengirim cookies), _on_idle_active bisa mencoba fallback
+            # unduh-dulu. Tanpa ini, lagu gagal tanpa suara dan tanpa error.
+            self._play_start_time = time.time()
+            self._current_info = info
+            self._download_fallback_tried = False
             try:
                 print(f"[player] mpv.play mulai")
                 self.play(direct_link)
@@ -210,6 +217,10 @@ class Player(mpv.MPV):
         local_file = candidates[-1]
         self._downloaded_file = local_file
         print(f"[player] memutar file lokal: {local_file}")
+        # Reset waktu mulai supaya kalau file lokal ini selesai diputar,
+        # _on_idle_active menghitung durasi dari file ini (bukan dari
+        # percobaan stream yang gagal), jadi tidak memicu fallback lagi.
+        self._play_start_time = time.time()
         self.play(local_file)
 
     def pause_stream(self):
@@ -228,6 +239,20 @@ class Player(mpv.MPV):
     def _on_idle_active(self, name, value):
         """Callback function for 'idle-active' property change."""
         if value is True and self.is_playing:
+            # Kalau lagu berhenti dalam < 10 detik sesudah mulai, itu
+            # hampir pasti mpv gagal memuat stream-nya diam-diam (mis.
+            # YouTube 403 — mpv tidak mengirim cookies seperti yt-dlp).
+            # Coba sekali dengan fallback unduh-dulu-putar-file-lokal
+            # (cara MediaStreamer, terbukti jalan) sebelum menyerah.
+            played = time.time() - getattr(self, '_play_start_time', 0)
+            if played < 10 and not getattr(self, '_download_fallback_tried', False):
+                self._download_fallback_tried = True
+                print(f"[player] lagu berhenti setelah {played:.1f} detik (gagal muat stream?); fallback: unduh dulu")
+                try:
+                    self._play_downloaded(self.current_link, getattr(self, '_current_info', None) or {})
+                    return
+                except Exception as e:
+                    print(f"[player] fallback unduh gagal: {e}")
             self.is_playing = False
 
             # Stop observing idle-active to prevent further triggers 
