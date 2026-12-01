@@ -51,7 +51,7 @@ _BAD_TITLE_WORDS = re.compile(
     r"explained|live\s*stream(?:ing)?|24\s*/\s*7|radio\s+24|full\s+concert|"
     r"full\s+show|documentary|dokumenter|full\s+movie|movie|episode|"
     r"ep\.?\s*\d+|berita|news|ceramah|khutbah|pengajian|drama|sinetron|"
-    r"drakor|sandiwara)\b"
+    r"drakor|sandiwara|polisi|police|penyidikan|penyidik|investigation)\b"
 )
 
 def _looks_like_song(title, duration=None):
@@ -1395,16 +1395,59 @@ class Player(mpv.MPV):
                                 continue
                             seen_titles.add(title)
                             results.append({"title": title, "link": link, "channel": channel})
-                info = None
+                # TIER 1 — lagu beneran dari YouTube Music (cara Parekoy
+                # Topic-only + MediaStreamer "songs shelf"): ytmusicapi
+                # search filter="songs" HANYA mengembalikan lagu (bukan
+                # video berita/drama/polisi), jadi video bukan-musik
+                # tidak bisa masuk secara struktur, bukan karena
+                # disaring kata judulnya. Kalau gagal / kosong, jatuh
+                # ke yt-dlp di bawah (cara lama).
                 try:
-                    from urllib.parse import quote_plus
-                    ytm_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
-                    info = self.search_ydl.extract_info(ytm_url, download=False)
-                except Exception as ytm_err:
-                    print(f"[search] YouTube Music gagal ({ytm_err}); fallback ke ytsearch")
-                    info = None
-                if info and info.get("entries"):
-                    _tambah_hasil(info.get("entries"))
+                    from ytmusicapi import YTMusic
+                    _ytm = YTMusic()
+                    _songs = _ytm.search(query, filter="songs", limit=20)
+                    _entries = []
+                    for _s in (_songs or []):
+                        if not isinstance(_s, dict):
+                            continue
+                        _vid = _s.get("videoId") or ""
+                        _t = (_s.get("title") or "").strip()
+                        if not _vid or not _t:
+                            continue
+                        _artists = _s.get("artists") or []
+                        _aname = ""
+                        if _artists and isinstance(_artists[0], dict):
+                            _aname = (_artists[0].get("name") or "").strip()
+                        # Judul = judul lagu SAJA (tanpa "Artis - " di
+                        # depan): kalau judulnya "Putri Gisella - ...",
+                        # dedup _same_song menganggap semua lagu Putri
+                        # Gisella itu lagu yang sama (berbagi frasa
+                        # "putri gisella") lalu membuangnya. Artis
+                        # disimpan di "channel" — ranking tetap menghitung
+                        # kata artis dari sana.
+                        _entries.append({
+                            "id": _vid, "title": _t, "channel": _aname,
+                            "duration": _s.get("duration_seconds"),
+                            "webpage_url": f"https://music.youtube.com/watch?v={_vid}",
+                        })
+                    if _entries:
+                        print(f"[search] ytmusicapi songs: {len(_entries)} lagu")
+                        _tambah_hasil(_entries)
+                except Exception as _ytm_err:
+                    print(f"[search] ytmusicapi songs gagal ({_ytm_err}); lanjut yt-dlp")
+                # TIER 2 — yt-dlp YouTube Music (cara lama), cuma kalau
+                # Tier 1 kurang dari 10 hasil.
+                info = None
+                if len(results) < 10:
+                    try:
+                        from urllib.parse import quote_plus
+                        ytm_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
+                        info = self.search_ydl.extract_info(ytm_url, download=False)
+                    except Exception as ytm_err:
+                        print(f"[search] YouTube Music gagal ({ytm_err}); fallback ke ytsearch")
+                        info = None
+                    if info and info.get("entries"):
+                        _tambah_hasil(info.get("entries"))
                 # YouTube Music cuma mengembalikan sedikit hasil (kadang
                 # cuma 6) — lagu aslinya bisa tidak masuk daftar (mis.
                 # cari "luruh cintaku sonia" cuma dapat 6, yang pertama
