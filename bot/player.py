@@ -248,9 +248,20 @@ class Player(mpv.MPV):
         def fetch_thread():
             results = []
             try:
-                mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+                # Mix YouTube MUSIK dulu (RDAMVM) supaya rekomendasinya
+                # cuma lagu — Mix YouTube biasa (RD) bisa kecampur video
+                # bukan-musik (vlog, video reaksi, dll.) yang ikut
+                # diputar autoplay dan bikin Emon bingung. Kalau Mix
+                # YouTube Musik kosong/gagal, jatuh ke Mix biasa (RD)
+                # supaya autoplay tetap dapat lagu baru.
+                mix_url = f"https://music.youtube.com/watch?v={video_id}&list=RDAMVM{video_id}"
                 info = self.recommend_ydl.extract_info(mix_url, download=False)
                 entries = info.get("entries") or []
+                if not entries:
+                    print(f"[autoplay] Mix YouTube Musik kosong; fallback ke Mix biasa")
+                    mix_url = f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}"
+                    info = self.recommend_ydl.extract_info(mix_url, download=False)
+                    entries = info.get("entries") or []
                 for entry in entries:
                     if not entry:
                         continue
