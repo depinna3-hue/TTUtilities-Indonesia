@@ -613,6 +613,17 @@ class TTUtilities(TeamTalk):
                     self.kick_user(textmessage.nFromUserID)
                 return
 
+        # Perintah PM tanpa garis miring, ala MediaStreamer: kalau pesan PM
+        # diawali kata perintah musik (p, s, n, b, ap, umumkan, u, v, r, d),
+        # tambahkan "/" di depan supaya dispatch biasa yang menanganinya.
+        # Di channel tetap harus pakai "/" seperti biasa.
+        if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+            msg_text = ttstr(textmessage.szMessage).strip()
+            if msg_text and not msg_text.startswith("/"):
+                first_word = msg_text.split(maxsplit=1)[0].lower()
+                if first_word in ("p", "s", "n", "b", "ap", "umumkan", "u", "v", "r", "d", "gl", "help"):
+                    textmessage.szMessage = ttstr("/" + msg_text)
+
         if textmessage.szMessage.startswith(ttstr("/weather")):
             command, *rest = ttstr(textmessage.szMessage).split(maxsplit=1)
             sender_user_id = textmessage.nFromUserID
