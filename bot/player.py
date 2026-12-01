@@ -1909,8 +1909,33 @@ _YDL_COOKIES = {"cookiefile": _COOKIES_PATH} if os.path.exists(_COOKIES_PATH) el
 # 'tv_samsung' + 'web_embedded' dibuang — tidak memberi format audio
 # yang tidak ada di 2 klien itu. Dipakai _ydl_opts (stream + warm),
 # download_ydl (fallback unduh), _prefetch_ydl (prefetch).
+# LAPIS 2 (2 Des 2026 — Emon: lagu MASIH ~16 detik sesudah pin):
+# pin TIDAK mempercepat. Bukti log Railway d4c8a349 2 Des 05:53 WIB
+# ("Orang Sebaik Aku", play_stream 22:53:28.313Z → mpv.play
+# 22:53:44.097Z = 15,8 detik): webpage 2,85 dtk + config klien
+# web_music 0,95 dtk + unduh player JS (base.js) 2,94 dtk + POST
+# player web_music 0,48 dtk + POST player web 0,87 dtk + Deno
+# (tantangan JS sig/n) 5,69 dtk + proses format 0,85 dtk. Jadi
+# hambatannya BUKAN jumlah klien, melainkan rantai permintaan
+# berurutan + Deno — pin tidak menyentuh ketiganya. Perbaikan di
+# sini: 'player_skip': ['configs'] — lewati unduh homepage
+# music.youtube.com buat ytcfg klien web_music (0,95 dtk); ytcfg
+# bawaan (INNERTUBE_CONTEXT WEB_REMIX) sudah cukup, STS + visitor
+# data diambil dari ytcfg halaman tonton (web). Didukung yt-dlp
+# (tes resminya di youtube/_video.py: "Skip download of additional
+# client configs (remix client config in this case)"). Sisa hambatan
+# besar (Deno ~5,7 dtk + webpage ~2,9 dtk) TIDAK bisa dipangkas
+# dari sini: Deno wajib buat tantangan sig/n klien web (tanpanya
+# tidak ada URL stream), dan menggantinya dengan QuickJS butuh
+# Deno dimatikan total (preferensi yt-dlp: Deno 1000 > QuickJS
+# 850) sehingga tidak ada fallback kalau QuickJS gagal — butuh
+# keputusan + tes live terpisah. Lihat juga _extract_stream_info
+# (warm lagu #1 sesudah ranking).
 _YDL_PLAYER_EXTRACTOR_ARGS = {
-    'youtube': {'player_client': ['web_music', 'web']},
+    'youtube': {
+        'player_client': ['web_music', 'web'],
+        'player_skip': ['configs'],
+    },
 }
 
 class Player(mpv.MPV):
@@ -2761,6 +2786,21 @@ class Player(mpv.MPV):
             # Disana" Putri Gisella) cuma karena urutannya di depan.
             if results:
                 results = _rank_search_results(query, results)
+            # Warm lagu #1 SETELAH ranking (perbaikan lambat, 2 Des
+            # 2026): warm di Tier 1/2/3 menargetkan results[0]
+            # SEBELUM ranking — lagu itu bisa beda dari #1 sesudah
+            # ranking (mis. Clarissa Caca: #1 sebelum ranking bukan
+            # versi Clarissa, sesudah ranking baru benar), jadi
+            # warm-nya sia-sia dan play_stream ekstrak ulang dari
+            # nol. Di sini results[0] sudah yang TERBAIK (sesudah
+            # ranking), jadi warm menargetkan lagu yang benar-benar
+            # akan diputar. Kalau lagunya sama dengan yang sudah
+            # di-warm, warm_stream_info mengembalikan False (sudah
+            # jalan / sudah di-cache) — tidak ada ekstrak ganda.
+            # Kalau beda, warm yang baru ini yang dipakai play_stream
+            # lewat dedup _extract_with_dedup (satu ekstrak saja).
+            if results:
+                self.warm_stream_info(results[0]["link"])
             if callback:
                 callback(results)
 
