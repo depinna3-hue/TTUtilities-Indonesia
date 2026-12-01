@@ -9,3 +9,4 @@ deep_translator
 msspeech
 yt_dlp
 youtube-search-python
+yt-dlp-ejs
