@@ -1452,7 +1452,9 @@ class TTUtilities(TeamTalk):
             self.player.search_results = {}
             self.player.current_search_index = 0
             self.enableVoiceTransmission(False)
-            if self.music_announce:
+            if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                self.privateMessage(textmessage.nFromUserID, "Playback dihentikan.")
+            elif self.music_announce:
                 self.send_message(f"{ttstr(user.szNickname)} stopped the playback")
             if self.bot_config['status_message'] is not None:
                 self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(self.bot_config['status_message']))
@@ -1475,7 +1477,9 @@ class TTUtilities(TeamTalk):
                     self.privateMessage(textmessage.nFromUserID, f"Volume maksimal yang diizinkan adalah {self.playback_config['max_volume']}")
                 else:
                     self.player.volume=volume
-                    if self.music_announce:
+                    if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                        self.privateMessage(textmessage.nFromUserID, f"Volume diubah ke {int(self.player.volume)}")
+                    elif self.music_announce:
                         self.send_message(f"{ttstr(user.szNickname)} has changed the volume to {int(self.player.volume)}")
             else:
                 self.privateMessage(textmessage.nFromUserID, "Ini sudah volume yang diatur")
@@ -1529,13 +1533,17 @@ class TTUtilities(TeamTalk):
         elif self.player.is_playing==True and self.player.pause == False:
             self.player.pause_stream()
             self.enableVoiceTransmission(False)
-            if self.music_announce:
+            if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                self.privateMessage(textmessage.nFromUserID, f"Dijeda: {title}")
+            elif self.music_announce:
                 self.send_message(f"{ttstr(user.szNickname)} paused the playback")
             self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Paused: {title}"))
         elif self.player.pause == True:
             self.enableVoiceTransmission(True)
             self.player.pause=False
             # self.player.is_playing=True
+            if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                self.privateMessage(textmessage.nFromUserID, f"Dilanjutkan: {title} 🎵")
             self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {title} 🎵"))
 
     def get_video_link(self, textmessage: TextMessage):
@@ -1553,10 +1561,17 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
         self.autoplay = not self.autoplay
-        if self.autoplay:
-            self.send_message("Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
+        # Konfirmasi ke tempat perintahnya datang: PM → PM, channel → channel.
+        if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+            if self.autoplay:
+                self.privateMessage(textmessage.nFromUserID, "Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
         else:
-            self.send_message("Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
+            if self.autoplay:
+                self.send_message("Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
+            else:
+                self.send_message("Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
 
     def handle_music_announce(self, textmessage: TextMessage):
         """Nyalakan/matikan pengumuman musik di channel (/umumkan).
@@ -1566,10 +1581,17 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
         self.music_announce = not self.music_announce
-        if self.music_announce:
-            self.send_message("Pengumuman musik NYALA 🎵 Bot bakal kasih tahu di channel tiap kali ada lagu yang diputar.")
+        # Konfirmasi ke tempat perintahnya datang: PM → PM, channel → channel.
+        if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+            if self.music_announce:
+                self.privateMessage(textmessage.nFromUserID, "Pengumuman musik NYALA 🎵 Bot bakal kasih tahu di channel tiap kali ada lagu yang diputar.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Pengumuman musik MATI. Musik tetap bunyi, tapi tanpa tulisan di channel.")
         else:
-            self.send_message("Pengumuman musik MATI. Musik tetap bunyi, tapi tanpa tulisan di channel.")
+            if self.music_announce:
+                self.send_message("Pengumuman musik NYALA 🎵 Bot bakal kasih tahu di channel tiap kali ada lagu yang diputar.")
+            else:
+                self.send_message("Pengumuman musik MATI. Musik tetap bunyi, tapi tanpa tulisan di channel.")
 
     def _play_next_autoplay(self):
         """Putar lagu berikutnya dari hasil pencarian (dipakai autoplay).
