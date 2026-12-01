@@ -68,6 +68,7 @@ class Player(mpv.MPV):
         """Searches YouTube in a separate thread (via yt-dlp ytsearch)."""
         def search_thread():
             results = []
+            seen_titles = set()
             try:
                 info = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
                 for entry in (info.get("entries") or []):
@@ -87,6 +88,18 @@ class Player(mpv.MPV):
                         continue
                     title = entry.get("title") or ""
                     if link:
+                        # Hapus duplikat judul: pencarian lagu spesifik sering
+                        # mengembalikan lagu YANG SAMA dari banyak pengunggah
+                        # (judul sama persis) — kalau ikut semua, autoplay
+                        # muter lagu yang sama berulang-ulang. Bandingkan
+                        # judul yang sudah dinormalisasi (huruf kecil, tanpa
+                        # tanda baca & spasi ganda) supaya "Lagu X (Official)"
+                        # dan "lagu x" tetap dianggap satu lagu.
+                        norm = "".join(c for c in title.lower() if c.isalnum() or c.isspace())
+                        norm = " ".join(norm.split())
+                        if norm and norm in seen_titles:
+                            continue
+                        seen_titles.add(norm)
                         results.append({"title": title, "link": link})
             except Exception as e:
                 print(f"Error searching YouTube: {e}")

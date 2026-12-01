@@ -1586,14 +1586,32 @@ class TTUtilities(TeamTalk):
     def _play_next_autoplay(self):
         """Putar lagu berikutnya dari hasil pencarian (dipakai autoplay).
         Kalau sudah di ujung daftar, balik lagi ke lagu pertama supaya
-        musiknya jalan terus dan lagunya tetap ganti-ganti."""
+        musiknya jalan terus dan lagunya tetap ganti-ganti.
+        Pengaman: lewati video yang judulnya sama dengan lagu yang sedang
+        diputar (lagu yang sama dari pengunggah lain) supaya autoplay tidak
+        muter lagu yang sama berulang-ulang."""
         if not self.player.search_results:
             return
         self.loading_new_track = True
-        if self.player.current_search_index < len(self.player.search_results) - 1:
-            self.player.current_search_index += 1
-        else:
-            self.player.current_search_index = 0
+        current_title = ""
+        try:
+            current_title = self.player.search_results[self.player.current_search_index].get("title", "")
+        except (IndexError, AttributeError, TypeError):
+            current_title = ""
+        def _norm(t):
+            return " ".join("".join(c for c in (t or "").lower() if c.isalnum() or c.isspace()).split())
+        current_norm = _norm(current_title)
+        tried = 0
+        total = len(self.player.search_results)
+        while tried < total:
+            if self.player.current_search_index < total - 1:
+                self.player.current_search_index += 1
+            else:
+                self.player.current_search_index = 0
+            tried += 1
+            next_title = self.player.search_results[self.player.current_search_index].get("title", "")
+            if _norm(next_title) != current_norm or tried >= total:
+                break
         next_link = self.player.search_results[self.player.current_search_index]['link']
         next_title = self.player.search_results[self.player.current_search_index]['title']
         self.player.current_link = next_link
