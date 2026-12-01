@@ -73,9 +73,18 @@ class Player(mpv.MPV):
                 for entry in (info.get("entries") or []):
                     if not entry:
                         continue
+                    # Lewati channel & playlist: hanya video yang bisa diputar.
+                    # ytsearch kadang mengembalikan channel sebagai hasil pertama
+                    # (mis. "putri gisella" -> channel PUTRIGISELLA); kalau
+                    # channel yang diputar, bot malah mengekstrak 42 video
+                    # satu-satu (7 menit) dan tetap tidak bunyi.
+                    if entry.get("_type") in ("channel", "playlist"):
+                        continue
                     video_id = entry.get("id", "")
                     link = (entry.get("webpage_url") or entry.get("url") or
                             (f"https://www.youtube.com/watch?v={video_id}" if video_id else ""))
+                    if not link or "watch?v=" not in link:
+                        continue
                     title = entry.get("title") or ""
                     if link:
                         results.append({"title": title, "link": link})
@@ -90,6 +99,13 @@ class Player(mpv.MPV):
         """Plays the audio stream using yt_dlp."""
         try:
             info = self.ydl.extract_info(link, download=False)
+            # Pengaman: kalau yang diekstrak ternyata playlist/channel (mis.
+            # lewat /u dengan tautan channel), ambil video pertamanya saja
+            # supaya tidak mengekstrak puluhan video dan tidak bunyi.
+            if info.get('_type') == 'playlist' and info.get('entries'):
+                first = next((e for e in info['entries'] if e), None)
+                if first:
+                    info = first
             direct_link = info['url']
             self.media_title = info['title']
             print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
