@@ -1201,6 +1201,12 @@ class Player(mpv.MPV):
         self.playback_config = self.config_handler.get_playback_config()
         self.is_playing=False
         self.volume=self.playback_config['default_volume']
+        # Rantai pengeras suara (cara Parekoy): loudnorm memaksa semua
+        # lagu ke -14 LUFS supaya kerasnya rata dan tidak ada lagu yang
+        # pelan sendiri. Dipasang di mpv lewat properti 'af' — berlaku
+        # untuk SEMUA pemutaran musik, baik jalur stream maupun file
+        # unduhan (fallback), karena filter menempel di mpv-nya.
+        self.af = "loudnorm=I=-14:TP=-1.5:LRA=11"
         self.current_link=None
         self.search_results = {}
         self.current_search_index = 0
