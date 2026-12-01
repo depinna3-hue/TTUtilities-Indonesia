@@ -1,4 +1,5 @@
 import glob
+import math
 import mpv
 import os
 import random
@@ -442,21 +443,28 @@ def _is_version(title):
 _LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 
 # Gain + limiter (perbaikan audio — menyamai Alfia/Parekoy).
-# _GAIN: +10 dB sesudah loudnorm (maks Parekoy; +6 dB ternyata belum
-# cukup — Emon 1 Des 22:57 WIB: suara Nadia "masih sama" sesudah deploy
-# +6 dB, sementara Alfia/Parekoy di volume 50 saja sudah kencang banget.
-# Jalur Nadia (mpv -> PulseAudio -> monitor -> TeamTalk) lebih panjang
-# dari Alfia/Parekoy (PCM langsung ke TeamTalk), jadi butuh gain lebih
-# besar untuk hasil yang sama. +10 dB aman: limiter menahan puncak di
-# -1 dBFS (terbukti ffmpeg lokal: nada mean -4,0 dB, puncak -1,0 dBFS;
-# sinyal panas +3 dB pun puncaknya tetap -1,0 dBFS).
+# _GAIN_DB: +10 dB sesudah loudnorm (maks Parekoy). BUKAN gain
+# mentah: gain ini digabung dengan gain volume /v (lihat
+# _volume_gain_db) jadi SATU filter `volume` di _build_audio_chain.
 # _LIMITER: alimiter ceiling -1 dBFS (0,891, cara Parekoy).
 # `level=false` WAJIB: bawaan alimiter `level=true` (auto level) memberi
 # makeup gain yang mendorong puncak kembali ke 0 dBFS (terbukti di
 # ffmpeg lokal 8.1.2: puncak +3 dB -> 0,00 dB dengan level=true,
 # -1,00 dB dengan level=false) — jadi tanpa level=false, ceiling
 # -1 dBFS tidak jalan dan limiter tidak menahan apa-apa.
-_GAIN = "volume=10dB"
+# KENAPA volume /v TIDAK lewat properti volume mpv lagi (lapis 2,
+# 1 Des 2026 — Emon: "Serius nggak ada lagi coba cek ke akar-akarnya"):
+# properti volume mpv itu KURVA KUBIK, bukan linear — TERBUKTI dari
+# render mpv langsung (libmpv 0.37, ao=pcm): volume 100 = 0 dB (unity),
+# volume 50 = -18,1 dB (kubik (0,5)^3 = -18,06 dB; linear cuma -6 dB),
+# volume 130 = +6,8 dB (kubik (1,3)^3 = +6,83 dB). Itulah akar "masih
+# sama" sesudah gain +6 dB lapis 1: Nadia di vol 50 = loudnorm -14 +
+# 6 - 18,06 = -26,06 LUFS, SAMA PERSIS dengan Alfia di vol 50
+# (-14 + (0,5)^2 = -26,04 LUFS) — gain +6 dB persis dibatalkan
+# selisih kurva kubik mpv vs kuadrat Alpha (6,02 dB). Volume /v
+# sekarang diterapkan sebagai gain dB di rantai `af` dengan rumus
+# volume Alpha, dan properti volume mpv DIPIN 100 (unity).
+_GAIN_DB = 10.0
 _LIMITER = "alimiter=limit=0.891:level=false"
 
 # Preset EQ: daftar (frekuensi Hz, gain dB) per preset. Dipakai filter
@@ -485,18 +493,50 @@ _SPEED_MAX = 2.0
 # terkonfirmasi). Jadi 8D/reverb tidak dibuat di batch ini.
 
 
+def _volume_gain_db(volume):
+    """Gain (dB) untuk nilai /v (0-130) — RUMUS VOLUME ALPHA.
+
+    Terverifikasi langsung dari decompile jadx 1 Des 2026 atas
+    AlphaMusicBot.apk (T/Q.java:318-327, method C(int)):
+    v<=0 -> 0.0 (hening; di sini dikembalikan None supaya pemanggil
+    bisa memakai filter `volume=0`); 1-100 -> (v/100)^2; 101-200 ->
+    v/100. Faktor ini diterapkan Alpha ke PCM sebelum InsertAudioBlock
+    (T/Q.java:3003: y02.f562m = min(f650s, 4.0); T/Q.java:4189/4239:
+    f650s = C(volume); jalur file media: nGainLevel =
+    round(C(volume)*1000), T/RunnableC0080s.java:42). Nilai kembalian
+    None berarti hening; selain itu dB (mis. v=50 -> -12,04 dB,
+    v=100 -> 0 dB, v=130 -> +2,28 dB). Nilai tidak valid (bukan angka)
+    dianggap 50 (bawaan). Pure (gampang dites)."""
+    try:
+        v = int(volume)
+    except (TypeError, ValueError):
+        v = 50
+    if v <= 0:
+        return None
+    if v > 100:
+        gain = min(v, 200) / 100.0
+    else:
+        g = v / 100.0
+        gain = g * g
+    return 20.0 * math.log10(gain)
+
+
 def _build_audio_chain(eq_preset="flat", speed=1.0, crossfade_secs=0,
-                       duration=None):
+                       duration=None, volume=50):
     """Bangun rantai `af` mpv dari setting sekarang. Pure (gampang
     dites): loudnorm selalu ada; EQ cuma kalau preset bukan flat;
     atempo cuma kalau kecepatan bukan 1.0; afade cuma kalau crossfade
     > 0 (fade-in 2 detik di awal; fade-out sepanjang crossfade di
     akhir lagu kalau durasinya diketahui dan lagunya cukup panjang —
     durasi harus > crossfade + 5 detik supaya fade-out tidak mulai
-    sebelum lagu benar-benar berjalan). Gain +10 dB dan limiter SELALU
-    ada di akhir (bukan setting) — loudnorm meratakan ke -14 LUFS,
-    gain menaikkan ke skala penuh (maks Parekoy), limiter
-    menahan puncak di -1 dBFS supaya tidak distorsi."""
+    sebelum lagu benar-benar berjalan). Volume /v (0-130, bawaan 50)
+    digabung dengan gain +10 dB jadi SATU filter `volume` (dB) dengan
+    rumus Alpha (lihat _volume_gain_db) — properti volume mpv DIPIN
+    100 (unity) karena kurvanya kubik (vol 50 = -18,1 dB, terbukti
+    render mpv langsung). Gain + limiter SELALU ada di akhir (bukan
+    setting) — loudnorm meratakan ke -14 LUFS, gain menaikkan ke skala
+    penuh (maks Parekoy), limiter menahan puncak di -1 dBFS supaya
+    tidak distorsi."""
     parts = [_LOUDNORM]
     for freq, gain in _EQ_PRESETS.get(eq_preset or "flat", []):
         parts.append(f"equalizer=f={freq}:g={gain}")
@@ -519,10 +559,17 @@ def _build_audio_chain(eq_preset="flat", speed=1.0, crossfade_secs=0,
         if dur is not None and dur > crossfade_secs + 5:
             parts.append(
                 f"afade=t=out:st={dur - crossfade_secs:g}:d={crossfade_secs}")
-    # Gain + limiter SELALU aktif (bukan setting) — cara Parekoy.
-    # Limiter PALING AKHIR supaya menangkap puncak sesudah semua
-    # filter lain (EQ/atempo/afade/gain).
-    parts.append(_GAIN)
+    # Volume /v + gain +10 dB digabung jadi SATU filter `volume` (dB)
+    # — rumus Alpha, supaya angka /v Nadia artinya SAMA dengan angka
+    # volume Alfia (v=50 -> -12,04 dB, v=100 -> 0 dB, v=130 -> +2,28 dB;
+    # total di v=50: +10 - 12,04 = -2,04 dB; di v=100: +10 dB).
+    # /v 0 = hening (filter volume=0). Limiter PALING AKHIR supaya
+    # menangkap puncak sesudah semua filter lain (EQ/atempo/afade/gain).
+    _gain_db = _volume_gain_db(volume)
+    if _gain_db is None:
+        parts.append("volume=0")
+    else:
+        parts.append(f"volume={_GAIN_DB + _gain_db:.2f}dB")
     parts.append(_LIMITER)
     return ",".join(parts)
 
@@ -1846,7 +1893,19 @@ class Player(mpv.MPV):
         super().__init__(ytdl=False, vo='null', video=False, *args, **kwargs)
         self.playback_config = self.config_handler.get_playback_config()
         self.is_playing=False
-        self.volume=self.playback_config['default_volume']
+        # Volume /v (0-130, bawaan 50) disimpan sebagai angka pengguna
+        # (self._user_volume) dan diterapkan sebagai gain dB di rantai
+        # `af` (rumus Alpha, lihat _volume_gain_db) — BUKAN lewat
+        # properti volume mpv, karena properti volume mpv itu KURVA
+        # KUBIK (terbukti render mpv langsung 1 Des 2026: vol 50 =
+        # -18,1 dB, vol 130 = +6,8 dB, vol 100 = 0 dB). Itulah akar
+        # "masih sama" sesudah gain +6 dB lapis 1: Nadia di vol 50 =
+        # -14 + 6 - 18,06 = -26,06 LUFS, sama persis dengan Alfia di
+        # vol 50 (-26,04 LUFS). Properti volume mpv DIPIN 100 (unity)
+        # supaya tidak ada pelemahan tersembunyi; ubah volume HANYA
+        # lewat set_user_volume() (itu yang membangun ulang rantai af).
+        self._user_volume = int(self.playback_config['default_volume'])
+        self.volume = 100
         # Rantai pengeras suara (cara Parekoy): loudnorm memaksa semua
         # lagu ke -14 LUFS supaya kerasnya rata dan tidak ada lagu yang
         # pelan sendiri, lalu gain +10 dB menaikkan ke skala penuh
@@ -1854,12 +1913,10 @@ class Player(mpv.MPV):
         # supaya tidak distorsi. Dipasang di mpv lewat properti 'af' —
         # berlaku untuk SEMUA pemutaran musik, baik jalur stream maupun
         # file unduhan (fallback), karena filter menempel di mpv-nya.
-        # BATASAN yang diketahui: properti volume mpv (50/100/130)
-        # diterapkan mpv SESUDAH rantai `af` (dengan soft-clipping
-        # bawaan mpv), jadi limiter di `af` tidak menjamin puncak
-        # sesudah boost volume 130 — tapi boost itu kecil dan mpv
-        # melembutkan clipping-nya; jangan coba "memperbaiki" dengan
-        # mengubah volume mpv.
+        # Volume /v ikut di rantai `af` (satu filter `volume` dB,
+        # rumus Alpha) — jadi limiter di akhir rantai MENJAMIN puncak
+        # sesudah SEMUA gain (termasuk /v 130), tidak seperti dulu
+        # waktu volume mpv diterapkan sesudah rantai af.
         # Setting audio (crossfade/EQ/kecepatan, batch 2) tersimpan di
         # file — dibaca di sini supaya sesudah restart bot, setting
         # yang terakhir dipakai tetap berlaku. Rantai `af` dibangun
@@ -2041,17 +2098,22 @@ class Player(mpv.MPV):
         bahwa gain benar-benar AKTIF di mpv (bukan cuma diset tapi
         ditolak/dibuang diam-diam). Kalau mpv menolak rantai, yang
         terbaca akan beda dari yang dipasang. Baca-balik dibungkus
-        try/except supaya tidak pernah mengganggu pemutaran."""
+        try/except supaya tidak pernah mengganggu pemutaran.
+        Akar lapis 2 (kubik mpv): log juga mencetak volume /v + gain
+        dB-nya, supaya dari log kelihatan angka /v berapa dan gain
+        berapa yang dipakai (properti volume mpv harus selalu 100)."""
         if duration is None:
             try:
                 duration = (getattr(self, "_current_info", None) or {}).get("duration")
             except Exception:
                 duration = None
+        _user_vol = getattr(self, "_user_volume", 50)
         chain = _build_audio_chain(
             getattr(self, "_eq_preset", "flat"),
             getattr(self, "_speed", 1.0),
             getattr(self, "_crossfade_secs", 0),
-            duration)
+            duration,
+            volume=_user_vol)
         self.af = chain
         try:
             _af_terbaca = self.af
@@ -2059,7 +2121,35 @@ class Player(mpv.MPV):
         except Exception:
             _af_terbaca = "?"
             _vol_terbaca = "?"
-        print(f"[audio] af aktif: {chain} | volume mpv: {_vol_terbaca} | af terbaca: {_af_terbaca}")
+        _gain_db = _volume_gain_db(_user_vol)
+        _gain_txt = "hening" if _gain_db is None else f"{_gain_db:+.2f} dB"
+        print(f"[audio] af aktif: {chain} | volume /v: {_user_vol} (gain {_gain_txt}) | volume mpv: {_vol_terbaca} | af terbaca: {_af_terbaca}")
+
+    def set_user_volume(self, volume):
+        """Set volume /v (0-130, skala perintah Emon; bawaan 50).
+
+        Dijepit ke [0, max_volume] lalu diterapkan sebagai gain dB di
+        rantai `af` (rumus Alpha) lewat _apply_audio_chain; properti
+        volume mpv tetap dipin 100 (unity) karena kurvanya kubik.
+        Mengembalikan volume akhir (angka /v). Nilai bukan angka =
+        tidak berubah (kembalikan volume sekarang)."""
+        try:
+            volume = int(volume)
+        except (TypeError, ValueError):
+            return getattr(self, "_user_volume", 50)
+        try:
+            _max = int(self.playback_config.get("max_volume", 130))
+        except (TypeError, ValueError):
+            _max = 130
+        volume = max(0, min(volume, _max))
+        self._user_volume = volume
+        self.volume = 100
+        self._apply_audio_chain()
+        return volume
+
+    def get_user_volume(self):
+        """Volume /v sekarang (0-130, angka perintah Emon)."""
+        return getattr(self, "_user_volume", 50)
 
     def _read_autoplay_mode(self):
         """Baca mode autoplay tersimpan (mix/artist). Bawaan mix."""

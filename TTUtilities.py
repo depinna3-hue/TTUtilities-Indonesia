@@ -2172,19 +2172,19 @@ class TTUtilities(TeamTalk):
         try:
             _, volume = ttstr(textmessage.szMessage).split(" ", 1)
             volume=int(volume)
-            if volume != int(self.player.volume):
+            if volume != int(self.player.get_user_volume()):
                 if volume > self.playback_config['max_volume']:
                     self.privateMessage(textmessage.nFromUserID, f"Volume maksimal yang diizinkan adalah {self.playback_config['max_volume']}")
                 else:
-                    self.player.volume=volume
+                    self.player.set_user_volume(volume)
                     if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
-                        self.privateMessage(textmessage.nFromUserID, f"Volume diubah ke {int(self.player.volume)}")
+                        self.privateMessage(textmessage.nFromUserID, f"Volume diubah ke {int(self.player.get_user_volume())}")
                     elif self.music_announce:
-                        self.send_message(f"{ttstr(user.szNickname)} has changed the volume to {int(self.player.volume)}")
+                        self.send_message(f"{ttstr(user.szNickname)} has changed the volume to {int(self.player.get_user_volume())}")
             else:
                 self.privateMessage(textmessage.nFromUserID, "Ini sudah volume yang diatur")
         except (ValueError, IndexError):
-            self.privateMessage(textmessage.nFromUserID, f"Volume saat ini adalah {int(self.player.volume)}")
+            self.privateMessage(textmessage.nFromUserID, f"Volume saat ini adalah {int(self.player.get_user_volume())}")
 
     def handle_seek_forward(self, textmessage: TextMessage):
         user=self.getUser(textmessage.nFromUserID)
