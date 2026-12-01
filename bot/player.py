@@ -50,7 +50,8 @@ _BAD_TITLE_WORDS = re.compile(
     r"fancam|fan\s*cam|stage\s+mix|choreography|lyric\s+prank|parody|review|"
     r"explained|live\s*stream(?:ing)?|24\s*/\s*7|radio\s+24|full\s+concert|"
     r"full\s+show|documentary|dokumenter|full\s+movie|movie|episode|"
-    r"ep\.?\s*\d+|berita|news|ceramah|khutbah|pengajian)\b"
+    r"ep\.?\s*\d+|berita|news|ceramah|khutbah|pengajian|drama|sinetron|"
+    r"drakor|sandiwara)\b"
 )
 
 def _looks_like_song(title, duration=None):
