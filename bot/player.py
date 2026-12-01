@@ -131,7 +131,20 @@ class Player(mpv.MPV):
             results = []
             seen_titles = set()
             try:
-                info = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
+                # Cari di YouTube MUSIC dulu (ytmsearch) supaya hasilnya
+                # cuma lagu — ytsearch biasa sering mengembalikan video
+                # bukan-musik (mis. cari "bertahan sakit berkulit" malah
+                # dapat video dokter "Penyakit Autoimun" / "Herpes" yang
+                # ikut diputar autoplay dan bikin Emon bingung).
+                # Kalau YouTube Music kosong/gagal, jatuh ke ytsearch biasa.
+                info = None
+                try:
+                    info = self.search_ydl.extract_info(f"ytmsearch20:{query}", download=False)
+                except Exception as ytm_err:
+                    print(f"[search] ytmsearch gagal ({ytm_err}); fallback ke ytsearch")
+                    info = None
+                if not info or not info.get("entries"):
+                    info = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
                 for entry in (info.get("entries") or []):
                     if not entry:
                         continue
