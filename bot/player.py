@@ -97,13 +97,35 @@ def _song_key(title):
         words.append(w)
     return " ".join(words)
 
+def _jaccard_same(wa, wb):
+    """Apakah dua daftar kata judul itu lagu yang sama menurut
+    kemiripan kata (Jaccard)? Sama kalau berbagi >= 2 kata DAN
+    Jaccard himpunan katanya >= 0.5 — mis. 'Cinta Berubah Benci'
+    vs 'Cinta Jadi Benci' (berbagi 'cinta'+'benci', Jaccard 0.5)
+    itu versi lagu yang sama walau satu kata di tengah beda dan
+    tidak ada frasa 2 kata yang sama. Tidak kena kalau cuma berbagi
+    1 kata ('Benci Tapi Rindu' vs 'Cinta Berubah Benci') atau
+    Jaccard-nya rendah ('Cinta' vs 'Cinta Tak Berujung', 0.33)."""
+    set_a = set(wa or [])
+    set_b = set(wb or [])
+    shared = set_a & set_b
+    if len(shared) < 2:
+        return False
+    union = set_a | set_b
+    if not union:
+        return False
+    return len(shared) / len(union) >= 0.5
+
 def _same_song(title_a, title_b):
     """Apakah dua judul itu lagu yang sama (walau pengunggahnya beda)?
     Sama kalau judul intinya sama persis, atau salah satu judul inti
     terkandung di judul inti lainnya (minimal 8 karakter), atau keduanya
     berbagi frasa 2 kata berurutan (mis. 'merayu tuhan' ada di 'Merayu
     Tuhan - Gisella' maupun di kompilasi '... MERAYU TUHAN ...', dan
-    'semua tentang kita' ada di versi Peterpan maupun Ariel Noah).
+    'semua tentang kita' ada di versi Peterpan maupun Ariel Noah),
+    atau kemiripan katanya tinggi (Jaccard >= 0.5 dengan >= 2 kata
+    sama — mis. 'Cinta Berubah Benci' vs 'Cinta Jadi Benci' itu versi
+    lagu yang sama walau satu kata di tengah beda).
     Frasa bersama dipakai karena judul lagu spesifik sering muncul dalam
     bentuk berbeda: artis di tengah judul, kompilasi multi-lagu, atau
     dinyanyikan ulang artis lain."""
@@ -134,6 +156,12 @@ def _same_song(title_a, title_b):
         return False
     bigrams_b = set(zip(wb, wb[1:]))
     if any(pair in bigrams_b for pair in zip(wa, wa[1:])):
+        return True
+    # Kemiripan kata (Jaccard): judul yang kata-katanya kebanyakan
+    # sama itu lagu yang sama walau satu kata di tengah beda — mis.
+    # "Cinta Berubah Benci" vs "Cinta Jadi Benci" vs "Cinta Menjadi
+    # Benci" vs "Cinta Dan Benci" (semuanya versi lagu yang sama).
+    if _jaccard_same(wa, wb):
         return True
     # Kunci tambahan (songkeys Alpha + kunci 'w:' Parekoy): kunci huruf
     # diurutkan sama, kunci kata diurutkan sama, atau semua kata judul
@@ -1237,6 +1265,9 @@ class Player(mpv.MPV):
         self.cache_secs = 2
         self.demuxer_readahead_secs = 1
         self.current_link=None
+        self._play_start_link = None  # link lagu yang mulai diputar
+        # (dipakai _on_idle_active untuk membedakan "stream gagal"
+        # dari "pengguna pencet N/S" — lihat _on_idle_active).
         self.search_results = {}
         self.current_search_index = 0
         self.recent_history = {}
@@ -1948,6 +1979,13 @@ class Player(mpv.MPV):
         seed' supaya picker tidak mengulang artis yang baru diputar."""
         try:
             print(f"[player] play_stream mulai: {link}")
+            # Catat lagu yang mulai diputar (link-nya): _on_idle_active
+            # memakai ini untuk membedakan "stream gagal diam-diam"
+            # dari "pengguna pencet N/S" — kalau lagu yang berhenti
+            # sudah bukan lagu ini lagi, fallback tidak boleh jalan.
+            # Dicatat di AWAL (sebelum prefetch/ekstrak) supaya jeda
+            # ekstrak yang lambat tidak membuat guard ketinggalan.
+            self._play_start_link = link
             # Jalur cepat (fix 4): file lokal hasil prefetch sudah siap —
             # putar langsung tanpa ekstrak (~5-9 detik) dan tanpa
             # buffering jaringan (~2-5 detik). Lagu /p pertama (belum
@@ -2046,7 +2084,10 @@ class Player(mpv.MPV):
         # Reset waktu mulai supaya kalau file lokal ini selesai diputar,
         # _on_idle_active menghitung durasi dari file ini (bukan dari
         # percobaan stream yang gagal), jadi tidak memicu fallback lagi.
+        # Link-nya juga dicatat ulang supaya guard _on_idle_active
+        # tetap tahu lagu ini yang sedang diputar.
         self._play_start_time = time.time()
+        self._play_start_link = link
         self.play(local_file)
 
     def pause_stream(self):
@@ -2071,7 +2112,20 @@ class Player(mpv.MPV):
             # Coba sekali dengan fallback unduh-dulu-putar-file-lokal
             # (cara MediaStreamer, terbukti jalan) sebelum menyerah.
             played = time.time() - getattr(self, '_play_start_time', 0)
-            if played < 10 and not getattr(self, '_download_fallback_tried', False):
+            # Guard: fallback cuma kalau lagu yang berhenti itu masih
+            # lagu yang sedang diputar. Kalau pengguna sudah pencet N/S
+            # (current_link sudah jadi lagu lain, sementara
+            # _play_start_link masih lagu yang berhenti tadi),
+            # berhentinya itu disengaja — jangan unduh/putar ulang.
+            # Kalau _play_start_link belum pernah dicatat, izinkan
+            # fallback (perilaku lama) supaya tidak merusak kasus
+            # yang belum dikenal.
+            _start_link = getattr(self, '_play_start_link', None)
+            _still_current = (
+                _start_link is None
+                or _start_link == getattr(self, 'current_link', None)
+            )
+            if played < 10 and _still_current and not getattr(self, '_download_fallback_tried', False):
                 self._download_fallback_tried = True
                 print(f"[player] lagu berhenti setelah {played:.1f} detik (gagal muat stream?); fallback: unduh dulu")
                 try:
