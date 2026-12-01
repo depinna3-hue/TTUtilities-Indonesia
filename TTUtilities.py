@@ -623,9 +623,10 @@ class TTUtilities(TeamTalk):
                 return
 
         # Perintah PM tanpa garis miring, ala MediaStreamer: kalau pesan PM
-        # diawali kata perintah musik (p, s, n, b, ap, umumkan, u, v, r, d),
-        # langsung panggil handler-nya (tanpa ubah szMessage, karena handler
-        # memecah pesan pakai spasi dan tidak butuh "/" di depannya).
+        # diawali kata perintah musik (p, s, n, b, ap, umumkan, u, v, r, d,
+        # ulang, acak, suka, favorit, hapusfavorit), langsung panggil
+        # handler-nya (tanpa ubah szMessage, karena handler memecah pesan
+        # pakai spasi dan tidak butuh "/" di depannya).
         # Di channel tetap harus pakai "/" seperti biasa.
         if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
             msg_text = ttstr(textmessage.szMessage).strip()
@@ -669,6 +670,21 @@ class TTUtilities(TeamTalk):
                     return
                 elif first_word == "gl":
                     self.get_video_link(textmessage)
+                    return
+                elif first_word == "ulang":
+                    self.handle_repeat(textmessage)
+                    return
+                elif first_word == "acak":
+                    self.handle_shuffle(textmessage)
+                    return
+                elif first_word == "suka":
+                    self.handle_favorite_add(textmessage)
+                    return
+                elif first_word == "favorit":
+                    self.handle_favorites_list(textmessage)
+                    return
+                elif first_word == "hapusfavorit":
+                    self.handle_favorite_remove(textmessage)
                     return
                 elif first_word == "help":
                     self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
@@ -853,6 +869,16 @@ class TTUtilities(TeamTalk):
             self.handle_forget_autoplay(textmessage)
         elif textmessage.szMessage==ttstr("/umumkan"):
             self.handle_music_announce(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/ulang")):
+            self.handle_repeat(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/acak")):
+            self.handle_shuffle(textmessage)
+        elif textmessage.szMessage==ttstr("/suka"):
+            self.handle_favorite_add(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/favorit")):
+            self.handle_favorites_list(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/hapusfavorit")):
+            self.handle_favorite_remove(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
             self.handle_seek_forward(textmessage)
         elif textmessage.szMessage.startswith(ttstr("-")):
@@ -1349,6 +1375,14 @@ class TTUtilities(TeamTalk):
 
         try:
             _, link = ttstr(textmessage.szMessage).split(" ", 1)
+            link = (link or "").strip()
+            if not link:
+                raise ValueError("tautan kosong")
+            # Tautan playlist: putar playlist utuh (semua lagunya masuk
+            # antrean), bukan cuma lagu pertama.
+            if "list=" in link:
+                self._play_playlist(textmessage, link)
+                return
             self.player.current_link=link
             self.enableVoiceTransmission(True)
             self.player.play_stream(link, by_user=True)
@@ -1360,10 +1394,252 @@ class TTUtilities(TeamTalk):
         except ValueError:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
 
+    def _play_playlist(self, textmessage: TextMessage, link):
+        """Putar playlist YouTube utuh: semua lagunya masuk antrean
+        (maks 50), lagu pertama langsung bunyi. Ekstraksi flat di
+        thread latar (tidak menghentikan lagu yang sedang diputar
+        sampai daftarnya siap). Konfirmasi jumlah lagu ke PM."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        sender = ttstr(textmessage.szFromUsername)
+        self.privateMessage(textmessage.nFromUserID, "Mengambil playlist, tunggu sebentar ya 🎵")
+        # Antrean ini milik yang memerintah (per pengguna).
+        self.player.set_search_user(sender)
+
+        def _playlist_thread():
+            try:
+                pl_title, entries, truncated = self.player.extract_playlist(link)
+            except Exception as e:
+                print(f"[playlist] gagal ({e})")
+                self.privateMessage(textmessage.nFromUserID, "Playlist-nya nggak bisa diambil, coba tautan lain ya.")
+                return
+            if not entries:
+                self.privateMessage(textmessage.nFromUserID, "Playlist-nya kosong atau nggak bisa diambil, coba tautan lain ya.")
+                return
+            self.player.search_results = entries
+            self.player.current_search_index = 0
+            self.player.save_search_user()
+            first = entries[0]
+            self.player.current_link = first["link"]
+            self.enableVoiceTransmission(True)
+            self.player.play_stream(first["link"], by_user=True)
+            self._maybe_fetch_recommendations()
+            self._prefetch_upcoming()
+            total = len(entries)
+            title_part = f"Playlist {pl_title} " if pl_title else "Playlist "
+            extra = " (cuma 50 pertama yang diambil)" if truncated else ""
+            self.privateMessage(textmessage.nFromUserID, f"{title_part}ditambah: {total} lagu 🎵{extra}")
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
+
+        threading.Thread(target=_playlist_thread, daemon=True).start()
+
+    def _play_favorite(self, textmessage: TextMessage, query):
+        """Putar lagu favorit: '/p favorit' (tanpa nomor) menampilkan
+        daftar favorit; '/p favorit <nomor>' memutar favorit nomor itu
+        (antrean jadi daftar favorit, mulai dari nomor itu)."""
+        parts = (query or "").strip().split()
+        if len(parts) == 1:
+            self.handle_favorites_list(textmessage)
+            return
+        try:
+            num = int(parts[1])
+        except (ValueError, IndexError):
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /p favorit <nomor> (lihat nomornya di /favorit)")
+            return
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        if self.player.is_playing is True:
+            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
+            return
+        favs = self.player.favorites.list_all()
+        if not favs:
+            self.privateMessage(textmessage.nFromUserID, "Favorit kamu masih kosong, coba /suka dulu buat nandain lagu kesayanganmu.")
+            return
+        if not (1 <= num <= len(favs)):
+            self.privateMessage(textmessage.nFromUserID, "Nomor favorit nggak ada, coba /favorit dulu ya.")
+            return
+        sender = ttstr(textmessage.szFromUsername)
+        entries = self.player.favorites_as_entries()
+        self.player.set_search_user(sender)
+        self.player.search_results = entries
+        self.player.current_search_index = num - 1
+        self.player.save_search_user()
+        chosen = entries[num - 1]
+        self.player.current_link = chosen["link"]
+        self.enableVoiceTransmission(True)
+        self.player.play_stream(chosen["link"], by_user=True)
+        self._maybe_fetch_recommendations()
+        self._prefetch_upcoming()
+        self.privateMessage(textmessage.nFromUserID, f"Memutar dari favorit: {chosen['title']} 🎵")
+        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {self.player._media_title}"))
+
+    def _play_search_index(self, index):
+        """Putar lagu di antrean aktif pada `index` (dipakai mode ulang
+        saat lagu habis). Bukan pilihan pengguna, jadi by_user=False."""
+        try:
+            results = self.player.search_results
+            if not results or not (0 <= index < len(results)):
+                return False
+            item = results[index]
+            link = item.get("link", "")
+            title = item.get("title", "")
+            if not link:
+                return False
+        except (IndexError, AttributeError, TypeError):
+            return False
+        self.player.current_search_index = index
+        self.player.save_search_user()
+        self.player.current_link = link
+        self.player.stop()
+        self.enableVoiceTransmission(True)
+        self.player.play_stream(link)
+        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {title} 🎵"))
+        self._prefetch_upcoming()
+        return True
+
+    def _repeat_mode_text(self, mode):
+        """Teks balasan buat mode ulang (Bahasa Indonesia gaul)."""
+        return {
+            "off": "Mode ulang: mati. Lagu berhenti setelah antrean habis.",
+            "one": "Mode ulang: satu 🎵 Lagu yang ini bakal diulang terus sampai kamu ganti mode.",
+            "all": "Mode ulang: semua 🎵 Kalau antrean habis, mulai lagi dari awal.",
+        }.get(mode, "Mode ulang: mati.")
+
+    def handle_repeat(self, textmessage: TextMessage):
+        """Mode ulang (/ulang): tanpa argumen siklus mati -> satu ->
+        semua -> mati; dengan argumen langsung set (satu/semua/mati).
+        Konfirmasi ke PM pengirim. Mode tersimpan di file."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        parts = ttstr(textmessage.szMessage).strip().split()
+        arg = parts[1].lower() if len(parts) > 1 else ""
+        if arg in ("satu", "one", "1"):
+            self.player.set_repeat_mode("one")
+            self.privateMessage(textmessage.nFromUserID, self._repeat_mode_text("one"))
+        elif arg in ("semua", "all"):
+            self.player.set_repeat_mode("all")
+            self.privateMessage(textmessage.nFromUserID, self._repeat_mode_text("all"))
+        elif arg in ("mati", "off", "0", "tidak"):
+            self.player.set_repeat_mode("off")
+            self.privateMessage(textmessage.nFromUserID, self._repeat_mode_text("off"))
+        elif arg in ("", "nyala", "on"):
+            mode = self.player.cycle_repeat_mode()
+            self.privateMessage(textmessage.nFromUserID, self._repeat_mode_text(mode))
+        else:
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /ulang [satu/semua/mati] — tanpa argumen, modenya ganti-ganti.")
+
+    def handle_shuffle(self, textmessage: TextMessage):
+        """Mode acak (/acak): tanpa argumen balik nyala/mati; dengan
+        argumen langsung set (nyala/mati). Kalau nyala, lagu berikutnya
+        dipilih acak dari antrean. Konfirmasi ke PM pengirim. Mode
+        tersimpan di file."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        parts = ttstr(textmessage.szMessage).strip().split()
+        arg = parts[1].lower() if len(parts) > 1 else ""
+        if arg in ("nyala", "on", "1", "ya"):
+            self.player.set_shuffle_mode("on")
+            self.privateMessage(textmessage.nFromUserID, "Acak: nyala 🎵 Lagu berikutnya dipilih acak dari antrean.")
+        elif arg in ("mati", "off", "0", "tidak"):
+            self.player.set_shuffle_mode("off")
+            self.privateMessage(textmessage.nFromUserID, "Acak: mati. Urutan lagu kembali normal.")
+        elif arg == "":
+            mode = self.player.toggle_shuffle_mode()
+            if mode == "on":
+                self.privateMessage(textmessage.nFromUserID, "Acak: nyala 🎵 Lagu berikutnya dipilih acak dari antrean.")
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Acak: mati. Urutan lagu kembali normal.")
+        else:
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /acak [nyala/mati] — tanpa argumen, nyala-matinya dibalik.")
+
+    def handle_favorite_add(self, textmessage: TextMessage):
+        """Tandai lagu yang sedang diputar sebagai favorit (/suka).
+        Konfirmasi ke PM pengirim."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        track = getattr(self.player, "_current_track", None) or {}
+        if not self.player.is_playing or not track.get("title"):
+            self.privateMessage(textmessage.nFromUserID, "Tidak ada lagu yang sedang diputar.")
+            return
+        vid = track.get("id", "")
+        title = track.get("title", "")
+        channel = track.get("channel", "") or track.get("artist", "")
+        if self.player.favorites.contains(video_id=vid, title=title):
+            self.privateMessage(textmessage.nFromUserID, "Lagu ini udah ada di favorit kamu 💕")
+            return
+        self.player.favorites.add(vid, title, channel)
+        self.privateMessage(textmessage.nFromUserID, f"Ditambah ke favorit: {title} 💕")
+
+    def handle_favorites_list(self, textmessage: TextMessage):
+        """Tampilkan daftar favorit bernomor (/favorit). Kalau ada nomor
+        sesudah 'favorit' (mis. '/favorit 3'), langsung putar favorit
+        nomor itu. Daftar dikirim ke PM, 4 baris per pesan."""
+        parts = ttstr(textmessage.szMessage).strip().split()
+        if len(parts) > 1 and parts[1].isdigit():
+            self._play_favorite(textmessage, "favorit " + parts[1])
+            return
+        favs = self.player.favorites.list_all()
+        if not favs:
+            self.privateMessage(textmessage.nFromUserID, "Favorit kamu masih kosong, tandai lagu yang lagi diputar pakai /suka ya 🎵")
+            return
+        lines = ["Favorit kamu:"]
+        for i, (_vid, channel, title) in enumerate(favs, 1):
+            suffix = f" - {channel}" if channel else ""
+            lines.append(f"{i}. {title}{suffix}")
+        for i in range(0, len(lines), 4):
+            chunk = "\n".join(lines[i:i + 4])
+            self.privateMessage(textmessage.nFromUserID, chunk)
+
+    def handle_favorite_remove(self, textmessage: TextMessage):
+        """Hapus lagu favorit (/hapusfavorit <nomor>). Konfirmasi ke PM."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        try:
+            _, num_str = ttstr(textmessage.szMessage).split(" ", 1)
+            num = int(num_str)
+        except (ValueError, IndexError):
+            self.privateMessage(textmessage.nFromUserID, "Cara pakai: /hapusfavorit <nomor> (lihat nomornya di /favorit)")
+            return
+        removed = self.player.favorites.remove(num)
+        if removed:
+            self.privateMessage(textmessage.nFromUserID, f"Dihapus dari favorit: {removed}")
+        else:
+            self.privateMessage(textmessage.nFromUserID, "Nomor favorit nggak ada, coba /favorit dulu ya.")
+
     def handle_youtube_search(self, textmessage: TextMessage):
         user=self.getUser(textmessage.nFromUserID)
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+
+        try:
+            _, query = ttstr(textmessage.szMessage).split(" ", 1)
+        except ValueError:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
+            return
+        query = (query or "").strip()
+        if not query:
+            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
+            return
+        # /p favorit [nomor]: putar lagu favorit / tampilkan daftar favorit.
+        if query.lower().startswith("favorit"):
+            self._play_favorite(textmessage, query)
+            return
+        # /p dengan tautan playlist: putar playlist utuh.
+        if query.startswith("http") and "list=" in query:
+            self._play_playlist(textmessage, query)
             return
 
         if self.player.is_playing is True:
@@ -1371,14 +1647,16 @@ class TTUtilities(TeamTalk):
             return
 
         try:
-            _, query = ttstr(textmessage.szMessage).split(" ", 1)
             self.privateMessage(textmessage.nFromUserID, "Mencari...")
+            # Daftar pencarian ini milik yang memerintah (per pengguna).
+            self.player.set_search_user(ttstr(textmessage.szFromUsername))
 
             def search_callback(results):
                 print(f"[search] callback mulai, hasil={len(results) if results else 0}")
                 if results:
                     self.player.search_results = results
                     self.player.current_search_index = 0
+                    self.player.save_search_user()
                     first_video_link = self.player.search_results[self.player.current_search_index]['link']
                     first_video_title = self.player.search_results[self.player.current_search_index]['title']
                     self.player.current_link=first_video_link
@@ -1421,6 +1699,8 @@ class TTUtilities(TeamTalk):
             return
 
         def play_next_track():
+            # N memakai daftar milik yang memerintah (per pengguna).
+            self.player.set_search_user(ttstr(textmessage.szFromUsername))
             if self.player.search_results:
                 total = len(self.player.search_results)
                 try:
@@ -1442,9 +1722,22 @@ class TTUtilities(TeamTalk):
                         break
                 if target is None:
                     target = min(self.player.current_search_index + 1, total - 1)
+                # Mode acak nyala: lagu berikutnya dipilih acak dari
+                # antrean (bukan urutan), tetap loncati varian lagu
+                # yang sama dengan lagu sekarang.
+                if self.player.shuffle_mode == "on" and total > 1:
+                    candidates = [
+                        idx for idx in range(total)
+                        if idx != self.player.current_search_index
+                        and not _same_song(
+                            self.player.search_results[idx].get("title", ""),
+                            current_title)]
+                    if candidates:
+                        target = random.choice(candidates)
                 if target != self.player.current_search_index:
                     self.loading_new_track = True
                     self.player.current_search_index = target
+                    self.player.save_search_user()
                     next_video_link = self.player.search_results[target]['link']
                     next_video_title = self.player.search_results[target]['title']
                     self.player.current_link=next_video_link
@@ -1458,7 +1751,7 @@ class TTUtilities(TeamTalk):
                 else:
                     self.privateMessage(textmessage.nFromUserID, "Kamu sudah sampai di akhir hasil pencarian.")
             else:
-                self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar.")
+                self.privateMessage(textmessage.nFromUserID, "Kamu belum cari lagu nih, coba /p dulu ya 🎵")
 
         threading.Thread(target=play_next_track).start() # Start in a separate thread
 
@@ -1469,10 +1762,13 @@ class TTUtilities(TeamTalk):
             return
 
         def play_previous_track():
+            # B memakai daftar milik yang memerintah (per pengguna).
+            self.player.set_search_user(ttstr(textmessage.szFromUsername))
             if self.player.search_results:
                 if self.player.current_search_index > 0:
                     self.loading_new_track = True
                     self.player.current_search_index -= 1
+                    self.player.save_search_user()
                     previous_video_link = self.player.search_results[self.player.current_search_index]['link']
                     previous_video_title = self.player.search_results[self.player.current_search_index]['title']
                     self.player.current_link=previous_video_link
@@ -1486,7 +1782,7 @@ class TTUtilities(TeamTalk):
                 else:
                     self.privateMessage(textmessage.nFromUserID, "Kamu sudah ada di awal hasil pencarian.")
             else:
-                self.privateMessage(textmessage.nFromUserID, "Tidak ada yang sedang diputar.")
+                self.privateMessage(textmessage.nFromUserID, "Kamu belum cari lagu nih, coba /p dulu ya 🎵")
 
         threading.Thread(target=play_previous_track).start()
 
@@ -1500,8 +1796,11 @@ class TTUtilities(TeamTalk):
         if self.player.is_playing==True:
             self.player.stop()
             self.player.current_link=None
-            self.player.search_results = {}
-            self.player.current_search_index = 0
+            # Stop: kosongkan antrean aktif + hapus daftar milik yang
+            # memerintah (per pengguna); daftar pengguna lain tetap
+            # tersimpan buat nanti.
+            self.player.set_search_user(ttstr(textmessage.szFromUsername))
+            self.player.clear_search_user(ttstr(textmessage.szFromUsername))
             self.player.clear_prefetch()
             self.enableVoiceTransmission(False)
             if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
@@ -1693,6 +1992,19 @@ class TTUtilities(TeamTalk):
             current_title = ""
         tried = 0
         total = len(self.player.search_results)
+        # Mode acak nyala: lagu berikutnya dipilih acak dari antrean
+        # (bukan urutan), tetap loncati varian lagu yang sama dengan
+        # lagu sekarang. Kalau tidak ada kandidat acak, pakai urutan biasa.
+        if self.player.shuffle_mode == "on" and total > 1:
+            candidates = [
+                idx for idx in range(total)
+                if idx != self.player.current_search_index
+                and not _same_song(
+                    self.player.search_results[idx].get("title", ""),
+                    current_title)]
+            if candidates:
+                self.player.current_search_index = random.choice(candidates)
+                tried = total  # lewati loop urutan di bawah
         while tried < total:
             if self.player.current_search_index < total - 1:
                 self.player.current_search_index += 1
@@ -1702,6 +2014,8 @@ class TTUtilities(TeamTalk):
             next_title = self.player.search_results[self.player.current_search_index].get("title", "")
             if not _same_song(next_title, current_title) or tried >= total:
                 break
+        # Tulis balik indeks ke daftar milik pemilik antrean aktif.
+        self.player.save_search_user()
         next_link = self.player.search_results[self.player.current_search_index]['link']
         next_title = self.player.search_results[self.player.current_search_index]['title']
         self.player.current_link = next_link
@@ -1864,10 +2178,28 @@ class TTUtilities(TeamTalk):
         if self.loading_new_track:
             return
 
+        # Mode ulang satu: putar lagi lagu yang sedang diputar (paling
+        # spesifik — menang atas autoplay).
+        if self.player.repeat_mode == "one" and self.player.search_results:
+            if self._play_search_index(self.player.current_search_index):
+                return
+
         # Autoplay: kalau nyala, langsung lanjut ke lagu berikutnya.
         if self.autoplay and self.player.search_results:
             self._play_next_autoplay()
             return
+
+        # Mode ulang semua (autoplay mati): antrean habis -> mulai lagi
+        # dari awal (atau acak kalau mode acak nyala).
+        if self.player.repeat_mode == "all" and self.player.search_results:
+            total = len(self.player.search_results)
+            if self.player.shuffle_mode == "on" and total > 1:
+                target = self.player.next_index_random(
+                    total, self.player.current_search_index)
+            else:
+                target = 0
+            if self._play_search_index(target):
+                return
 
         self.enableVoiceTransmission(False)  
         if self.bot_config['status_message'] is not None:

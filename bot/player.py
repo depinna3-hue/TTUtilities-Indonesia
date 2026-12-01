@@ -1,6 +1,7 @@
 import glob
 import mpv
 import os
+import random
 import re
 import threading
 import time
@@ -115,6 +116,48 @@ def _jaccard_same(wa, wb):
     if not union:
         return False
     return len(shared) / len(union) >= 0.5
+
+def _segment_is_channel(seg_words, chan_words):
+    """Apakah segmen judul itu nama channel/uploader (sama persis, atau
+    salah satu berisi semua kata yang lain — mis. 'Rhoma Irama Official'
+    vs 'Rhoma Irama')? Butuh >= 2 kata di sisi yang lebih pendek supaya
+    nama channel 1 kata tidak menelan segmen judul yang kebetulan sama."""
+    if not seg_words or not chan_words:
+        return False
+    if seg_words == chan_words:
+        return True
+    small, big = (seg_words, chan_words) if len(seg_words) <= len(chan_words) else (chan_words, seg_words)
+    return len(small) >= 2 and all(w in big for w in small)
+
+
+def _strip_channel_from_title(title, channel):
+    """Hapus nama channel/uploader dari judul ('Lagu A - Rhoma Irama'
+    atau 'Rhoma Irama - Lagu A' -> 'Lagu A') untuk keperluan dedup
+    playlist: semua lagu satu artis berbagi bigram nama artisnya, dan
+    tanpa ini dedup menganggap lagu-lagu beda dari artis yang sama itu
+    lagu yang sama (playlist satu artis runtuh jadi 1 lagu). Judul yang
+    disimpan tetap judul lengkap aslinya; yang dipangkas cuma salinan
+    untuk perbandingan dedup."""
+    if not title or not channel:
+        return title
+    chan_words = _song_key(channel).split()
+    if not chan_words:
+        return title
+    parts = [p.strip() for p in title.split(" - ")]
+    if len(parts) < 2:
+        return title
+    kept = []
+    removed = False
+    for p in parts:
+        pw = _song_key(p).split()
+        if pw and _segment_is_channel(pw, chan_words):
+            removed = True
+            continue
+        kept.append(p)
+    if removed and kept:
+        return " - ".join(kept).strip()
+    return title
+
 
 def _same_song(title_a, title_b):
     """Apakah dua judul itu lagu yang sama (walau pengunggahnya beda)?
@@ -564,6 +607,8 @@ _PREFETCH_COUNT = 2                 # Berapa lagu berikutnya disiapkan.
 _PREFETCH_CACHE_DIR = "/tmp/ttutils-cache"  # Folder file lagu prefetch.
 _PREFETCH_KEEP = 3                  # Simpan 3 file cache terbaru saja.
 _STREAM_URL_TTL = 6 * 3600          # URL stream hasil ekstrak berlaku 6 jam.
+_PLAYLIST_MAX = 50                  # Maks lagu dari satu playlist yang masuk antrean.
+_FAVORITES_MAX = 100                # Maks lagu favorit yang disimpan.
 
 def _video_id_from_link(link):
     """Ambil video_id YouTube dari tautan watch/music (11 karakter).
@@ -696,6 +741,111 @@ class _DiskHistory:
             self._rows = []
             self._rebuild_index()
             self._save()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._rows)
+
+
+class _Favorites:
+    """Lagu favorit di file disk (per server — bot ini satu server).
+    Isi: id video + channel + judul, dipisah tab (kolom sama seperti
+    _DiskHistory). Simpan atomik via file .tmp + ganti (os.replace).
+    Maks 100 lagu; yang tertua dibuang kalau penuh. Lagu dikenali
+    dari id video (kalau ada), kalau tidak ada id, dari judul intinya."""
+
+    def __init__(self, path, max_items=_FAVORITES_MAX):
+        self.path = path
+        self.max_items = max_items
+        self._lock = threading.Lock()
+        self._rows = []  # list (video_id, channel, title), tertua dulu
+        self._load()
+
+    def _load(self):
+        try:
+            if not os.path.exists(self.path):
+                return
+            with open(self.path, "r", encoding="utf-8",
+                      errors="replace") as f:
+                for line in f:
+                    line = line.rstrip("\n")
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 3:
+                        self._rows.append((parts[0], parts[1], parts[2]))
+                    elif len(parts) == 2:
+                        self._rows.append((parts[0], "", parts[1]))
+            self._rows = self._rows[-self.max_items:]
+        except OSError as e:
+            print(f"[favorit] gagal dibaca ({e}); mulai kosong")
+            self._rows = []
+
+    def _save(self):
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("# Nadia favorites (TTUtilities): id\tchannel\ttitle\n")
+                for vid, chan, title in self._rows:
+                    title = (title or "").replace("\t", " ").replace("\n", " ")
+                    f.write(f"{vid}\t{chan}\t{title}\n")
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print(f"[favorit] gagal disimpan ({e})")
+
+    def contains(self, video_id=None, title=None):
+        """Apakah lagu ini sudah ada di favorit? Cek id dulu, kalau
+        tidak ada id, cek judul intinya."""
+        with self._lock:
+            if video_id:
+                for vid, _chan, _title in self._rows:
+                    if vid and vid == video_id:
+                        return True
+            if title:
+                key = _song_key(title)
+                if key:
+                    for _vid, _chan, t in self._rows:
+                        if _song_key(t) == key:
+                            return True
+            return False
+
+    def add(self, video_id, title, channel=""):
+        """Tambah lagu ke favorit. Kembalikan True kalau ditambah,
+        False kalau sudah ada di favorit (atau tidak ada id/judul)."""
+        if not video_id and not title:
+            return False
+        with self._lock:
+            if video_id:
+                for vid, _chan, _title in self._rows:
+                    if vid and vid == video_id:
+                        return False
+            if title:
+                key = _song_key(title)
+                if key:
+                    for _vid, _chan, t in self._rows:
+                        if _song_key(t) == key:
+                            return False
+            self._rows = [r for r in self._rows
+                          if not (video_id and r[0] == video_id)]
+            self._rows.append((video_id or "", channel or "", title or ""))
+            self._rows = self._rows[-self.max_items:]
+            self._save()
+            return True
+
+    def remove(self, index):
+        """Hapus favorit nomor `index` (1-based). Kembalikan judul
+        yang dihapus, atau None kalau nomornya tidak ada."""
+        with self._lock:
+            if not (1 <= index <= len(self._rows)):
+                return None
+            _vid, _chan, title = self._rows.pop(index - 1)
+            self._save()
+            return title or ""
+
+    def list_all(self):
+        """Daftar favorit: list (video_id, channel, title), tertua dulu."""
+        with self._lock:
+            return list(self._rows)
 
     def __len__(self):
         with self._lock:
@@ -1270,6 +1420,18 @@ class Player(mpv.MPV):
         # dari "pengguna pencet N/S" — lihat _on_idle_active).
         self.search_results = {}
         self.current_search_index = 0
+        # Daftar pencarian PER PENGGUNA: username -> {"results": [...],
+        # "index": int}. Dulu satu daftar global — kalau dua orang cari
+        # barengan, daftarnya tabrakan (N orang A muter daftar orang B).
+        # search_results / current_search_index di atas tetap jadi antrean
+        # AKTIF (yang sedang diputar); set_search_user() menyimpan +
+        # memuat antrean milik orang yang memerintah, save_search_user()
+        # menulis balik antrean aktif ke daftar orang itu. Daftar
+        # disimpan sebagai objek list yang sama (bukan salinan) supaya
+        # sisipan rekomendasi autoplay langsung terlihat di daftar
+        # pemiliknya; yang perlu ditulis balik cuma indeksnya.
+        self._user_search = {}
+        self._active_search_user = None
         self.recent_history = {}
         # Riwayat autoplay di FILE DISK (maks 500 lagu, per server) +
         # picker berskor (cara Alpha) + gerbang Topic (cara Parekoy).
@@ -1280,9 +1442,17 @@ class Player(mpv.MPV):
         _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.autoplay_history = _DiskHistory(
             os.path.join(_root, "autoplay_history.txt"))
+        # Lagu favorit di file disk (maks 100, per server). File ini
+        # mulai kosong tiap deploy bersih Railway (FS ephemeral) — sama
+        # seperti riwayat autoplay.
+        self.favorites = _Favorites(os.path.join(_root, "favorites.txt"))
         self._picker = _ScoredPicker(
             fetcher=self._picker_fetch, history=self.autoplay_history,
             mode=self._read_autoplay_mode())
+        # Mode ulang + acak (tersimpan di file, selamat dari restart —
+        # pola yang sama seperti autoplay_mode.txt).
+        self._repeat_mode = self._read_repeat_mode()
+        self._shuffle_mode = self._read_shuffle_mode()
         self._current_track = None  # dict {id, title, channel, artist}
         self._autoplay_fails = 0    # gagal pick berturut-turut (maks 3 lalu diam)
         self._topic_cache = {}      # video_id -> True/False/None (gerbang Topic)
@@ -1399,6 +1569,237 @@ class Player(mpv.MPV):
         except OSError as e:
             print(f"[autoplay] mode gagal disimpan ({e})")
         return True
+
+    # -- mode ulang + acak (tersimpan di file, pola autoplay_mode) --------
+    def _mode_path(self, filename):
+        """Jalur file mode di root proyek (dipisah supaya tes bisa
+        mengarahkan ke folder sementara)."""
+        _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(_root, filename)
+
+    def _read_repeat_mode(self):
+        """Baca mode ulang tersimpan: 'off'/'one'/'all'. Bawaan off."""
+        try:
+            with open(self._mode_path("repeat_mode.txt"),
+                      "r", encoding="utf-8") as f:
+                mode = f.read().strip().lower()
+            if mode in ("off", "one", "all"):
+                return mode
+        except (OSError, AttributeError):
+            pass
+        return "off"
+
+    def _read_shuffle_mode(self):
+        """Baca mode acak tersimpan: 'off'/'on'. Bawaan off."""
+        try:
+            with open(self._mode_path("shuffle_mode.txt"),
+                      "r", encoding="utf-8") as f:
+                mode = f.read().strip().lower()
+            if mode in ("off", "on"):
+                return mode
+        except (OSError, AttributeError):
+            pass
+        return "off"
+
+    @property
+    def repeat_mode(self):
+        """Mode ulang saat ini: 'off' (mati), 'one' (ulang lagu ini
+        terus), 'all' (ulang antrean dari awal kalau habis)."""
+        return getattr(self, "_repeat_mode", "off")
+
+    def set_repeat_mode(self, mode):
+        """Ganti mode ulang + simpan ke file. Kembalikan False kalau
+        modenya tidak dikenal."""
+        mode = (mode or "").strip().lower()
+        if mode not in ("off", "one", "all"):
+            return False
+        self._repeat_mode = mode
+        try:
+            with open(self._mode_path("repeat_mode.txt"),
+                      "w", encoding="utf-8") as f:
+                f.write(mode + "\n")
+        except OSError as e:
+            print(f"[ulang] mode gagal disimpan ({e})")
+        return True
+
+    def cycle_repeat_mode(self):
+        """Siklus mode ulang: off -> one -> all -> off. Kembalikan
+        mode barunya."""
+        nxt = {"off": "one", "one": "all", "all": "off"}.get(
+            self.repeat_mode, "off")
+        self.set_repeat_mode(nxt)
+        return nxt
+
+    @property
+    def shuffle_mode(self):
+        """Mode acak saat ini: 'off' (urutan normal) atau 'on'
+        (lagu berikutnya dipilih acak dari antrean)."""
+        return getattr(self, "_shuffle_mode", "off")
+
+    def set_shuffle_mode(self, mode):
+        """Ganti mode acak + simpan ke file. Kembalikan False kalau
+        modenya tidak dikenal."""
+        mode = (mode or "").strip().lower()
+        if mode not in ("off", "on"):
+            return False
+        self._shuffle_mode = mode
+        try:
+            with open(self._mode_path("shuffle_mode.txt"),
+                      "w", encoding="utf-8") as f:
+                f.write(mode + "\n")
+        except OSError as e:
+            print(f"[acak] mode gagal disimpan ({e})")
+        return True
+
+    def toggle_shuffle_mode(self):
+        """Balik mode acak (off <-> on). Kembalikan mode barunya."""
+        nxt = "on" if self.shuffle_mode == "off" else "off"
+        self.set_shuffle_mode(nxt)
+        return nxt
+
+    @staticmethod
+    def next_index_random(total, current):
+        """Pilih indeks acak dari antrean (0..total-1) yang BUKAN
+        indeks sekarang. Kalau antrean cuma 1 lagu, kembalikan lagu
+        itu. Dipakai mode acak buat lagu berikutnya."""
+        if total <= 1:
+            return 0
+        choices = [i for i in range(total) if i != current]
+        return random.choice(choices)
+
+    # -- daftar pencarian per pengguna --------------------------------------
+    def set_search_user(self, username):
+        """Jadikan daftar pencarian milik `username` sebagai antrean
+        aktif. Antrean aktif yang lama disimpan dulu ke daftar
+        pemiliknya (supaya indeksnya tidak hilang). Kalau pengguna
+        belum pernah cari, antrean aktif jadi kosong. Username None
+        atau "" = tidak ada pemilik (antrean aktif dikosongkan)."""
+        username = (username or "").strip() or None
+        if username == getattr(self, "_active_search_user", None):
+            return
+        old = getattr(self, "_active_search_user", None)
+        if old is not None:
+            self.save_search_user()
+        if username is None:
+            self._active_search_user = None
+            self.search_results = {}
+            self.current_search_index = 0
+            return
+        entry = self._user_search.get(username)
+        if entry:
+            self.search_results = entry.get("results") or {}
+            try:
+                self.current_search_index = int(entry.get("index", 0))
+            except (TypeError, ValueError):
+                self.current_search_index = 0
+        else:
+            self.search_results = {}
+            self.current_search_index = 0
+        self._active_search_user = username
+
+    def save_search_user(self):
+        """Tulis balik antrean aktif (daftar + indeks) ke daftar milik
+        pemilik aktif. Dipanggil sesudah antrean diganti atau indeks
+        berubah (cari, N/B, autoplay maju)."""
+        active = getattr(self, "_active_search_user", None)
+        if active is None:
+            return
+        results = self.search_results
+        if not isinstance(results, list):
+            results = []
+        try:
+            index = int(self.current_search_index)
+        except (TypeError, ValueError):
+            index = 0
+        self._user_search[active] = {"results": results, "index": index}
+
+    def clear_search_user(self, username=None):
+        """Hapus daftar pencarian milik `username` (bawaan: pemilik
+        aktif) dan kosongkan antrean aktif kalau itu daftarnya.
+        Dipakai perintah stop (S): musik berhenti buat semua orang,
+        tapi daftar pengguna lain tetap tersimpan."""
+        username = (username or "").strip() or getattr(
+            self, "_active_search_user", None)
+        if not username:
+            self.search_results = {}
+            self.current_search_index = 0
+            return
+        self._user_search.pop(username, None)
+        if username == getattr(self, "_active_search_user", None):
+            self.search_results = {}
+            self.current_search_index = 0
+
+    def user_has_search(self, username):
+        """True kalau pengguna ini punya daftar pencarian yang tidak kosong."""
+        if not username:
+            return False
+        entry = self._user_search.get((username or "").strip())
+        return bool(entry and isinstance(entry.get("results"), list)
+                    and entry["results"])
+
+    # -- playlist + favorit ---------------------------------------------------
+    def extract_playlist(self, link, max_items=_PLAYLIST_MAX):
+        """Ambil daftar lagu dari tautan playlist YouTube (flat, cepat
+        — cuma daftar entri, tanpa info per video). Kembalikan
+        (judul_playlist, entries, terpotong): entries = list
+        {"title","link","channel"} yang sudah disaring (filter judul +
+        dedup lagu sama, sama seperti hasil pencarian) dan dipotong
+        max_items; terpotong = True kalau playlist aslinya lebih dari
+        max_items lagu valid. (None, [], False) kalau tautan bukan
+        playlist / kosong / gagal."""
+        try:
+            info = self.recommend_ydl.extract_info(link, download=False)
+        except Exception as e:
+            print(f"[playlist] ekstrak gagal ({e})")
+            return (None, [], False)
+        if not info or not info.get("entries"):
+            return (None, [], False)
+        pl_title = (info.get("title") or "").strip()
+        entries = []
+        seen_titles = []
+        valid_total = 0
+        for entry in (info.get("entries") or []):
+            if not entry:
+                continue
+            if entry.get("_type") in ("channel", "playlist"):
+                continue
+            video_id = entry.get("id", "")
+            if not video_id:
+                continue
+            title = (entry.get("title") or "").strip()
+            if not title:
+                continue
+            channel = entry.get("channel") or entry.get("uploader") or ""
+            if not _looks_like_song(title, entry.get("duration")):
+                continue
+            # Dedup dengan judul tanpa nama channel (lagu beda dari
+            # artis yang sama tidak boleh runtuh jadi satu).
+            dedup_title = _strip_channel_from_title(title, channel)
+            if any(_same_song(dedup_title, prev) for prev in seen_titles):
+                continue
+            seen_titles.append(dedup_title)
+            valid_total += 1
+            if len(entries) < max_items:
+                entries.append({
+                    "title": title,
+                    "link": f"https://www.youtube.com/watch?v={video_id}",
+                    "channel": channel,
+                })
+        return (pl_title, entries, valid_total > max_items)
+
+    def favorites_as_entries(self):
+        """Daftar favorit sebagai entri antrean ({"title","link",
+        "channel"}) — dipakai buat memutar favorit lewat N/B."""
+        entries = []
+        for vid, channel, title in self.favorites.list_all():
+            if not vid:
+                continue
+            entries.append({
+                "title": title or "",
+                "link": f"https://www.youtube.com/watch?v={vid}",
+                "channel": channel or "",
+            })
+        return entries
 
     def search_youtube(self, query, callback=None):
         """Searches YouTube in a separate thread (via yt-dlp ytsearch)."""
