@@ -30,6 +30,7 @@ class HelpCommands():
             "/cs <status>": "Khusus admin: Mengganti pesan status",
             "/cg mode": "Khusus admin: Mengganti jenis kelamin bot. Pilihan: m untuk laki-laki, f untuk perempuan, n untuk netral.",
             "/private <name>": "Memindahkanmu dan satu orang lain ke channel pribadi yang tersembunyi dan tidak bisa dilihat siapa pun. Channel ini hanya untuk 2 pengguna dan akan dihapus setelah kalian berdua keluar dari server.",
+            "/ap": "Menyalakan atau mematikan autoplay. Kalau nyala, begitu satu lagu selesai bot otomatis muter lagu berikutnya dari hasil pencarian, jadi musiknya jalan terus dan lagunya ganti-ganti.",
             "/save": "Khusus admin: Menyimpan konfigurasi kalau kamu sudah mengganti nama bot dan mau menyimpannya.",
             "/help": "Menampilkan pesan bantuan ini."
         }

@@ -103,6 +103,10 @@ class TTUtilities(TeamTalk):
         self.account_creator=Account()
         self.player.end_callback = self.on_playback_end
         self.loading_new_track = False
+        # Autoplay ala Nazipa/MediaStreamer: kalau nyala, begitu satu lagu
+        # selesai bot otomatis muter lagu berikutnya dari hasil pencarian,
+        # jadi musiknya jalan terus dan lagunya ganti-ganti.
+        self.autoplay = False
 
         if self.teamtalk_license_config['license_name'] is not None and self.teamtalk_license_config['license_key'] is not None:
             TeamTalk5.setLicense(ttstr(self.teamtalk_license_config['license_name']), ttstr(self.teamtalk_license_config['license_key']))
@@ -748,6 +752,8 @@ class TTUtilities(TeamTalk):
             self.handle_next_track(textmessage)
         elif textmessage.szMessage==ttstr("/b"):
             self.handle_previous_track(textmessage)
+        elif textmessage.szMessage==ttstr("/ap"):
+            self.handle_autoplay(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
             self.handle_seek_forward(textmessage)
         elif textmessage.szMessage.startswith(ttstr("-")):
@@ -1442,9 +1448,48 @@ class TTUtilities(TeamTalk):
         else:
             self.privateMessage(textmessage.nFromUserID, self.player.current_link)
 
+    def handle_autoplay(self, textmessage: TextMessage):
+        """Nyalakan/matikan autoplay (/ap). Kalau nyala, begitu satu lagu
+        selesai bot otomatis muter lagu berikutnya dari hasil pencarian."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        self.autoplay = not self.autoplay
+        if self.autoplay:
+            self.send_message("Autoplay NYALA 🎵 Lagu bakal muter terus, ganti-ganti sendiri.")
+        else:
+            self.send_message("Autoplay MATI. Lagu berhenti setelah yang ini selesai.")
+
+    def _play_next_autoplay(self):
+        """Putar lagu berikutnya dari hasil pencarian (dipakai autoplay).
+        Kalau sudah di ujung daftar, balik lagi ke lagu pertama supaya
+        musiknya jalan terus dan lagunya tetap ganti-ganti."""
+        if not self.player.search_results:
+            return
+        self.loading_new_track = True
+        if self.player.current_search_index < len(self.player.search_results) - 1:
+            self.player.current_search_index += 1
+        else:
+            self.player.current_search_index = 0
+        next_link = self.player.search_results[self.player.current_search_index]['link']
+        next_title = self.player.search_results[self.player.current_search_index]['title']
+        self.player.current_link = next_link
+        self.player.stop()
+        self.enableVoiceTransmission(True)
+        self.player.play_stream(next_link)
+        self.send_message(f"Autoplay memutar: {next_title} 🎵")
+        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} 🎵"))
+        self.loading_new_track = False
+
     def on_playback_end(self):
         """Callback function to be called when playback ends."""
         if self.loading_new_track:
+            return
+
+        # Autoplay: kalau nyala, langsung lanjut ke lagu berikutnya.
+        if self.autoplay and self.player.search_results:
+            self._play_next_autoplay()
             return
 
         self.enableVoiceTransmission(False)  
