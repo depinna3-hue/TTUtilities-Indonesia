@@ -3439,6 +3439,7 @@ class Player(mpv.MPV):
             self._play_start_time = time.time()
             self._current_info = info
             self._download_fallback_tried = False
+            self._fallback_downloading = False
             # Terapkan rantai audio (loudnorm + EQ + atempo + afade)
             # buat lagu ini — fade-out memakai durasi lagu ini kalau
             # diketahui (jalur stream); jalur prefetch tidak punya
@@ -3501,28 +3502,38 @@ class Player(mpv.MPV):
             except OSError:
                 pass
             self._downloaded_file = None
-        self.download_ydl.download([link])
-        # Cari file hasil unduhan (ekstensi mengikuti format yang didapat).
-        video_id = info.get('id') or ''
-        candidates = sorted(glob.glob(f'/tmp/ttutils-audio-{video_id}.*'))
-        if not candidates:
-            candidates = sorted(glob.glob('/tmp/ttutils-audio-*'))
-        if not candidates:
-            raise RuntimeError('file audio hasil unduhan tidak ketemu')
-        local_file = candidates[-1]
-        self._downloaded_file = local_file
-        print(f"[player] memutar file lokal: {local_file}")
-        # Reset waktu mulai supaya kalau file lokal ini selesai diputar,
-        # _on_idle_active menghitung durasi dari file ini (bukan dari
-        # percobaan stream yang gagal), jadi tidak memicu fallback lagi.
-        # Link-nya juga dicatat ulang supaya guard _on_idle_active
-        # tetap tahu lagu ini yang sedang diputar.
-        self._play_start_time = time.time()
-        self._play_start_link = link
-        # Rantai audio buat file lokal ini (durasi dari info yang
-        # sama seperti jalur stream).
-        self._apply_audio_chain(duration=info.get("duration"))
-        self.play(local_file)
+        # Tandai fallback sedang berjalan: watchdog + on_playback_end
+        # harus MENAHAN diri selama unduhan (mpv diam = bukan macet,
+        # dan lagu pengganti belum diputuskan) — kalau tidak, bot
+        # loncat ke lagu berikut padahal file ini sedang diunduh
+        # (fix ganti-ganti sendiri, 2 Des 2026). Dibersihkan di
+        # finally (sukses maupun gagal).
+        self._fallback_downloading = True
+        try:
+            self.download_ydl.download([link])
+            # Cari file hasil unduhan (ekstensi mengikuti format yang didapat).
+            video_id = info.get('id') or ''
+            candidates = sorted(glob.glob(f'/tmp/ttutils-audio-{video_id}.*'))
+            if not candidates:
+                candidates = sorted(glob.glob('/tmp/ttutils-audio-*'))
+            if not candidates:
+                raise RuntimeError('file audio hasil unduhan tidak ketemu')
+            local_file = candidates[-1]
+            self._downloaded_file = local_file
+            print(f"[player] memutar file lokal: {local_file}")
+            # Reset waktu mulai supaya kalau file lokal ini selesai diputar,
+            # _on_idle_active menghitung durasi dari file ini (bukan dari
+            # percobaan stream yang gagal), jadi tidak memicu fallback lagi.
+            # Link-nya juga dicatat ulang supaya guard _on_idle_active
+            # tetap tahu lagu ini yang sedang diputar.
+            self._play_start_time = time.time()
+            self._play_start_link = link
+            # Rantai audio buat file lokal ini (durasi dari info yang
+            # sama seperti jalur stream).
+            self._apply_audio_chain(duration=info.get("duration"))
+            self.play(local_file)
+        finally:
+            self._fallback_downloading = False
 
     def pause_stream(self):
         self.pause=True
@@ -3616,6 +3627,16 @@ class Player(mpv.MPV):
         dan harus di-skip (pemanggil yang memanggil callback). Dipakai
         loop watchdog + tes."""
         if not getattr(self, "is_playing", False):
+            self._watchdog_last_pos = None
+            self._watchdog_last_pos_time = None
+            self._watchdog_fired = False
+            return False
+        # Fallback unduh-dulu sedang berjalan (stream gagal muat, player
+        # mengunduh file lokal): mpv diam selama unduhan, tapi itu BUKAN
+        # macet — jangan skip. Reset penghitung supaya tidak langsung
+        # fire sesudah unduhan selesai (fix ganti-ganti sendiri,
+        # 2 Des 2026).
+        if getattr(self, "_fallback_downloading", False):
             self._watchdog_last_pos = None
             self._watchdog_last_pos_time = None
             self._watchdog_fired = False

@@ -196,6 +196,14 @@ class TTUtilities(TeamTalk):
         # membedakannya.
         self._watchdog_stopping = False
         self.loading_new_track = False
+        # Kunci ganti lagu (fix /n berulang, 2 Des 2026): SATU RLock
+        # yang menyeragamkan SEMUA operasi ganti lagu (N, B, autoplay,
+        # watchdog, ulang) supaya /n yang ditekan cepat-cepat antre
+        # satu-satu, tidak berebut baca indeks + stop() + play_stream().
+        # RLock (bukan Lock) supaya jalur yang sama boleh masuk lagi
+        # dari thread yang sama. loading_new_track HANYA diset /
+        # dibersihkan di dalam lock ini.
+        self._track_lock = threading.RLock()
         # Autoplay ala Nazipa/MediaStreamer: kalau nyala, begitu satu lagu
         # selesai bot otomatis muter lagu berikutnya dari hasil pencarian,
         # jadi musiknya jalan terus dan lagunya ganti-ganti.
@@ -209,6 +217,13 @@ class TTUtilities(TeamTalk):
         # Video terakhir yang sudah diambil rekomendasinya (supaya tidak
         # mengambil rekomendasi yang sama berulang-ulang untuk satu lagu).
         self._last_recommendation_video_id = ""
+        # Autoplay kehabisan lagu yang belum diputar (daftar habis dan
+        # rekomendasi belum datang): musik berhenti, JANGAN balik ke
+        # lagu yang sudah diputar di sesi ini. Dibersihkan saat
+        # rekomendasi baru tiba (lalu autoplay lanjut sendiri) atau
+        # saat _play_next_autoplay menemukan lagu baru. Fix pengulangan
+        # murni-autoplay, 2 Des 2026.
+        self._autoplay_exhausted = False
         # Pengumuman musik di channel: bawaan MATI (Emon, 1 Des 2026).
         # Kalau nyala, bot kirim "meminta memutar" dll ke channel saat musik
         # diputar; kalau mati, musik tetap bunyi tapi tanpa tulisan di channel.
@@ -1740,14 +1755,21 @@ class TTUtilities(TeamTalk):
                 return False
         except (IndexError, AttributeError, TypeError):
             return False
-        self.player.current_search_index = index
-        self.player.save_search_user()
-        self.player.current_link = link
-        self.player.stop()
-        self.enableVoiceTransmission(True)
-        self.player.play_stream(link)
-        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {title} 🎵"))
-        self._prefetch_upcoming()
+        # Dikunci _track_lock seperti jalur ganti lagu lain (fix /n
+        # berulang): ulang tidak boleh berebut dengan N/B/autoplay.
+        with self._track_lock:
+            self.loading_new_track = True
+            try:
+                self.player.current_search_index = index
+                self.player.save_search_user()
+                self.player.current_link = link
+                self.player.stop()
+                self.enableVoiceTransmission(True)
+                self.player.play_stream(link)
+                self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {title} 🎵"))
+            finally:
+                self.loading_new_track = False
+            self._prefetch_upcoming()
         return True
 
     def _repeat_mode_text(self, mode):
@@ -2211,58 +2233,43 @@ class TTUtilities(TeamTalk):
 
         def play_next_track():
             # N memakai daftar milik yang memerintah (per pengguna).
-            self.player.set_search_user(ttstr(textmessage.szFromUsername))
-            if self.player.search_results:
-                total = len(self.player.search_results)
-                try:
-                    current_title = self.player.search_results[self.player.current_search_index].get("title", "")
-                except (IndexError, AttributeError, TypeError):
-                    current_title = ""
-                # Cari lagu BERIKUTNYA yang lagunya BEDA (bukan varian
-                # lagu yang sama dengan judul beda-beda) — loncati semua
-                # yang _same_song dengan lagu sekarang, putar sekali
-                # keliling daftar kalau perlu. Kalau seluruh daftar cuma
-                # satu lagu itu-itu saja, tetap mainkan lagu berikutnya
-                # (indeks+1) supaya tombol N tidak diam.
-                target = None
-                for step in range(1, total + 1):
-                    idx = (self.player.current_search_index + step) % total
-                    title = self.player.search_results[idx].get("title", "")
-                    if not _same_song(title, current_title):
-                        target = idx
-                        break
-                if target is None:
-                    target = min(self.player.current_search_index + 1, total - 1)
-                # Mode acak nyala: lagu berikutnya dipilih acak dari
-                # antrean (bukan urutan), tetap loncati varian lagu
-                # yang sama dengan lagu sekarang.
-                if self.player.shuffle_mode == "on" and total > 1:
-                    candidates = [
-                        idx for idx in range(total)
-                        if idx != self.player.current_search_index
-                        and not _same_song(
-                            self.player.search_results[idx].get("title", ""),
-                            current_title)]
-                    if candidates:
-                        target = random.choice(candidates)
-                if target != self.player.current_search_index:
-                    self.loading_new_track = True
-                    self.player.current_search_index = target
-                    self.player.save_search_user()
-                    next_video_link = self.player.search_results[target]['link']
-                    next_video_title = self.player.search_results[target]['title']
-                    self.player.current_link=next_video_link
-                    self.player.stop()
-                    self.enableVoiceTransmission(True)
-                    self.player.play_stream(next_video_link, by_user=True)
-                    self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
-                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_video_title} \U0001f3b5"))
-                    self.loading_new_track = False
-                    self._prefetch_upcoming()
+            # Seluruh ganti lagu dikunci _track_lock (fix /n berulang,
+            # 2 Des 2026): /n yang ditekan cepat antre satu-satu,
+            # tidak berebut baca indeks + stop() + play_stream().
+            with self._track_lock:
+                self.player.set_search_user(ttstr(textmessage.szFromUsername))
+                if self.player.search_results:
+                    total = len(self.player.search_results)
+                    target = self._next_different_index()
+                    if target is None:
+                        # Seluruh daftar cuma satu lagu itu-itu saja:
+                        # tetap mainkan lagu berikutnya (indeks+1)
+                        # supaya tombol N tidak diam (perilaku lama).
+                        try:
+                            current = self.player.current_search_index
+                        except (IndexError, AttributeError, TypeError):
+                            current = 0
+                        target = min(current + 1, total - 1)
+                    if target != self.player.current_search_index:
+                        self.loading_new_track = True
+                        try:
+                            self.player.current_search_index = target
+                            self.player.save_search_user()
+                            next_video_link = self.player.search_results[target]['link']
+                            next_video_title = self.player.search_results[target]['title']
+                            self.player.current_link = next_video_link
+                            self.player.stop()
+                            self.enableVoiceTransmission(True)
+                            self.player.play_stream(next_video_link, by_user=True)
+                            self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
+                            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_video_title} \U0001f3b5"))
+                        finally:
+                            self.loading_new_track = False
+                        self._prefetch_upcoming()
+                    else:
+                        self.privateMessage(textmessage.nFromUserID, "Kamu sudah sampai di akhir hasil pencarian.")
                 else:
-                    self.privateMessage(textmessage.nFromUserID, "Kamu sudah sampai di akhir hasil pencarian.")
-            else:
-                self.privateMessage(textmessage.nFromUserID, "Kamu belum cari lagu nih, coba /p dulu ya 🎵")
+                    self.privateMessage(textmessage.nFromUserID, "Kamu belum cari lagu nih, coba /p dulu ya 🎵")
 
         threading.Thread(target=play_next_track).start() # Start in a separate thread
 
@@ -2275,26 +2282,30 @@ class TTUtilities(TeamTalk):
 
         def play_previous_track():
             # B memakai daftar milik yang memerintah (per pengguna).
-            self.player.set_search_user(ttstr(textmessage.szFromUsername))
-            if self.player.search_results:
-                if self.player.current_search_index > 0:
-                    self.loading_new_track = True
-                    self.player.current_search_index -= 1
-                    self.player.save_search_user()
-                    previous_video_link = self.player.search_results[self.player.current_search_index]['link']
-                    previous_video_title = self.player.search_results[self.player.current_search_index]['title']
-                    self.player.current_link=previous_video_link
-                    self.player.stop()
-                    self.enableVoiceTransmission(True)
-                    self.player.play_stream(previous_video_link, by_user=True)
-                    self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
-                    self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {previous_video_title} \U0001f3b5"))
-                    self.loading_new_track = False
-                    self._prefetch_upcoming()
+            # Dikunci _track_lock seperti N (fix /n berulang, 2 Des 2026).
+            with self._track_lock:
+                self.player.set_search_user(ttstr(textmessage.szFromUsername))
+                if self.player.search_results:
+                    if self.player.current_search_index > 0:
+                        self.loading_new_track = True
+                        try:
+                            self.player.current_search_index -= 1
+                            self.player.save_search_user()
+                            previous_video_link = self.player.search_results[self.player.current_search_index]['link']
+                            previous_video_title = self.player.search_results[self.player.current_search_index]['title']
+                            self.player.current_link = previous_video_link
+                            self.player.stop()
+                            self.enableVoiceTransmission(True)
+                            self.player.play_stream(previous_video_link, by_user=True)
+                            self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
+                            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {previous_video_title} \U0001f3b5"))
+                        finally:
+                            self.loading_new_track = False
+                        self._prefetch_upcoming()
+                    else:
+                        self.privateMessage(textmessage.nFromUserID, "Kamu sudah ada di awal hasil pencarian.")
                 else:
-                    self.privateMessage(textmessage.nFromUserID, "Kamu sudah ada di awal hasil pencarian.")
-            else:
-                self.privateMessage(textmessage.nFromUserID, "Kamu belum cari lagu nih, coba /p dulu ya 🎵")
+                    self.privateMessage(textmessage.nFromUserID, "Kamu belum cari lagu nih, coba /p dulu ya 🎵")
 
         threading.Thread(target=play_previous_track).start()
 
@@ -2493,57 +2504,61 @@ class TTUtilities(TeamTalk):
         musiknya jalan terus dan lagunya tetap ganti-ganti.
         Pengaman: lewati video yang judulnya sama dengan lagu yang sedang
         diputar (lagu yang sama dari pengunggah lain) supaya autoplay tidak
-        muter lagu yang sama berulang-ulang."""
-        if not self.player.search_results:
-            return
-        self.loading_new_track = True
-        current_title = ""
-        try:
-            current_title = self.player.search_results[self.player.current_search_index].get("title", "")
-        except (IndexError, AttributeError, TypeError):
-            current_title = ""
-        tried = 0
-        total = len(self.player.search_results)
-        # Mode acak nyala: lagu berikutnya dipilih acak dari antrean
-        # (bukan urutan), tetap loncati varian lagu yang sama dengan
-        # lagu sekarang. Kalau tidak ada kandidat acak, pakai urutan biasa.
-        if self.player.shuffle_mode == "on" and total > 1:
-            candidates = [
-                idx for idx in range(total)
-                if idx != self.player.current_search_index
-                and not _same_song(
-                    self.player.search_results[idx].get("title", ""),
-                    current_title)]
-            if candidates:
-                self.player.current_search_index = random.choice(candidates)
-                tried = total  # lewati loop urutan di bawah
-        while tried < total:
-            if self.player.current_search_index < total - 1:
-                self.player.current_search_index += 1
-            else:
-                self.player.current_search_index = 0
-            tried += 1
-            next_title = self.player.search_results[self.player.current_search_index].get("title", "")
-            if not _same_song(next_title, current_title) or tried >= total:
-                break
-        # Tulis balik indeks ke daftar milik pemilik antrean aktif.
-        self.player.save_search_user()
-        next_link = self.player.search_results[self.player.current_search_index]['link']
-        next_title = self.player.search_results[self.player.current_search_index]['title']
-        self.player.current_link = next_link
-        self.player.stop()
-        self.enableVoiceTransmission(True)
-        self.player.play_stream(next_link)
-        if self.music_announce:
-            self.send_message(f"Autoplay memutar: {next_title} 🎵")
-        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} 🎵"))
-        self.loading_new_track = False
-        # Autoplay ala Rocky: kalau sisa lagu tinggal sedikit, ambil
-        # rekomendasi lagu mirip di latar supaya daftar terus terisi.
-        self._maybe_fetch_recommendations()
-        # Prefetch: siapkan 2 lagu berikutnya di latar supaya jeda
-        # antar lagu autoplay hilang (langsung bunyi dari file).
-        self._prefetch_upcoming()
+        muter lagu yang sama berulang-ulang. Lagu yang sudah diputar di
+        sesi ini juga dilewati kalau masih ada yang belum diputar
+        (fix lagu diulang, 2 Des 2026)."""
+        # Seluruh ganti lagu dikunci _track_lock (fix /n berulang):
+        # autoplay tidak boleh berebut dengan N/B/watchdog.
+        with self._track_lock:
+            if not self.player.search_results:
+                return
+            total = len(self.player.search_results)
+            # Autoplay TIDAK BOLEH balik ke lagu yang sudah diputar di
+            # sesi ini, walau daftar sudah habis (fix pengulangan
+            # murni-autoplay, 2 Des 2026): allow_played=False. Kalau
+            # tidak ada lagu beda yang belum diputar, musik berhenti
+            # sampai rekomendasi baru datang (flag _autoplay_exhausted;
+            # dilanjutkan _on_recommendations), bukan mengulang lagu.
+            target = self._next_different_index(allow_played=False)
+            if target is None:
+                if not getattr(self, "_autoplay_exhausted", False):
+                    self._autoplay_exhausted = True
+                    user_id = getattr(self, "_last_music_requester_id", None)
+                    if user_id:
+                        try:
+                            self.privateMessage(user_id, "Daftarnya sudah habis dan semua lagunya sudah diputar, jadi gue berhenti dulu ya — gue lagi cari lagu baru, nanti lanjut sendiri 🎵")
+                        except Exception:
+                            pass
+                    print("[autoplay] daftar habis, semua lagu sudah diputar — berhenti (tunggu rekomendasi)")
+                # Berhenti bersih (matikan transmisi + kembalikan
+                # status) supaya bot tidak menyiarkan sunyi.
+                self._stop_playback_cleanup()
+                return
+            # Ada lagu baru: bersihkan flag kehabisan (kalau tadi sempat
+            # habis, sekarang ada lagu lagi).
+            self._autoplay_exhausted = False
+            self.loading_new_track = True
+            try:
+                self.player.current_search_index = target
+                # Tulis balik indeks ke daftar milik pemilik antrean aktif.
+                self.player.save_search_user()
+                next_link = self.player.search_results[target]['link']
+                next_title = self.player.search_results[target]['title']
+                self.player.current_link = next_link
+                self.player.stop()
+                self.enableVoiceTransmission(True)
+                self.player.play_stream(next_link)
+                if self.music_announce:
+                    self.send_message(f"Autoplay memutar: {next_title} 🎵")
+                self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} 🎵"))
+            finally:
+                self.loading_new_track = False
+            # Autoplay ala Rocky: kalau sisa lagu tinggal sedikit, ambil
+            # rekomendasi lagu mirip di latar supaya daftar terus terisi.
+            self._maybe_fetch_recommendations()
+            # Prefetch: siapkan 2 lagu berikutnya di latar supaya jeda
+            # antar lagu autoplay hilang (langsung bunyi dari file).
+            self._prefetch_upcoming()
 
     def _prefetch_upcoming(self, count=2, _from_timer=False):
         """Prefetch (diam-diam) lagu-lagu berikutnya di antrean supaya
@@ -2663,48 +2678,83 @@ class TTUtilities(TeamTalk):
 
         def _on_recommendations(new_songs):
             try:
-                existing_titles = []
-                try:
-                    for item in (self.player.search_results or []):
-                        existing_titles.append(item.get("title", ""))
-                except (AttributeError, TypeError):
-                    pass
-                try:
-                    for title in (self.player.recent_history or {}).keys():
-                        existing_titles.append(title)
-                except (AttributeError, TypeError):
-                    pass
-                added = 0
-                # Sisipkan lagu baru TEPAT SETELAH lagu yang sedang
-                # diputar (bukan di ujung daftar) supaya artisnya cepat
-                # berganti — habis Putri Gisella langsung Andika Mahesa.
-                try:
-                    insert_at = self.player.current_search_index + 1
-                except (AttributeError, TypeError):
-                    insert_at = len(self.player.search_results or [])
-                for song in (new_songs or []):
-                    if added >= 15:
-                        break
-                    title = song.get("title", "")
-                    link = song.get("link", "")
-                    if not title or not link:
-                        continue
-                    # Lagu dianggap sudah ada kalau judul intinya sama
-                    # dengan lagu di daftar/riwayat (lagu yang sama dari
-                    # pengunggah berbeda, atau kompilasi yang memuatnya).
-                    if any(_same_song(title, prev) for prev in existing_titles):
-                        continue
-                    existing_titles.append(title)
+                # Sisipan daftar dikunci _track_lock supaya tidak
+                # berebut dengan ganti lagu (N/B/autoplay/watchdog)
+                # yang sedang membaca/mengubah indeks daftar.
+                with self._track_lock:
+                    existing_titles = []
                     try:
-                        self.player.search_results.insert(insert_at + added, {"title": title, "link": link})
+                        for item in (self.player.search_results or []):
+                            existing_titles.append(item.get("title", ""))
                     except (AttributeError, TypeError):
-                        break
-                    added += 1
-                if added:
-                    print(f"[autoplay] rekomendasi: +{added} lagu baru (daftar kini {len(self.player.search_results)} lagu)")
-                    # Lagu baru disisipkan tepat sesudah lagu sekarang —
-                    # langsung prefetch supaya gilirannya nanti instan.
-                    self._prefetch_upcoming()
+                        pass
+                    try:
+                        for title in (self.player.recent_history or {}).keys():
+                            existing_titles.append(title)
+                    except (AttributeError, TypeError):
+                        pass
+                    added = 0
+                    # Sisipkan lagu baru TEPAT SETELAH lagu yang sedang
+                    # diputar (bukan di ujung daftar) supaya artisnya cepat
+                    # berganti — habis Putri Gisella langsung Andika Mahesa.
+                    try:
+                        insert_at = self.player.current_search_index + 1
+                    except (AttributeError, TypeError):
+                        insert_at = len(self.player.search_results or [])
+                    for song in (new_songs or []):
+                        if added >= 15:
+                            break
+                        title = song.get("title", "")
+                        link = song.get("link", "")
+                        if not title or not link:
+                            continue
+                        # Lagu dianggap sudah ada kalau judul intinya sama
+                        # dengan lagu di daftar/riwayat (lagu yang sama dari
+                        # pengunggah berbeda, atau kompilasi yang memuatnya).
+                        if any(_same_song(title, prev) for prev in existing_titles):
+                            continue
+                        # Lapisan kedua: jangan sisipkan lagu yang sudah
+                        # ada di riwayat disk 500 lagu (autoplay_history)
+                        # — picker sudah menyaring, tapi lagu yang sudah
+                        # diputar sesi ini tidak boleh masuk lagi ke
+                        # daftar lewat rekomendasi (fix pengulangan).
+                        try:
+                            _vid = ""
+                            if "watch?v=" in link:
+                                _vid = link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
+                            _hist = getattr(self.player, "autoplay_history", None)
+                            if _hist is not None and _hist.contains(_vid or None, title, ""):
+                                continue
+                        except Exception:
+                            pass
+                        existing_titles.append(title)
+                        try:
+                            self.player.search_results.insert(insert_at + added, {"title": title, "link": link})
+                        except (AttributeError, TypeError):
+                            break
+                        added += 1
+                    if added:
+                        print(f"[autoplay] rekomendasi: +{added} lagu baru (daftar kini {len(self.player.search_results)} lagu)")
+                        # Lagu baru disisipkan tepat sesudah lagu sekarang —
+                        # langsung prefetch supaya gilirannya nanti instan.
+                        self._prefetch_upcoming()
+                # Autoplay sempat kehabisan lagu (flag _autoplay_exhausted)
+                # dan rekomendasi baru BARU SAJA tiba: lanjutkan musik
+                # sendiri dari lagu baru yang disisipkan (fix pengulangan
+                # murni-autoplay, 2 Des 2026). Hanya kalau bot sedang
+                # tidak memutar apa-apa (lagu habis = diam) supaya tidak
+                # memotong lagu yang sedang jalan (mis. pengguna baru
+                # saja menekan /p atau /n).
+                if (added > 0
+                        and getattr(self, "_autoplay_exhausted", False)
+                        and getattr(self, "autoplay", False)
+                        and not getattr(self.player, "is_playing", True)):
+                    self._autoplay_exhausted = False
+                    print("[autoplay] rekomendasi baru tiba sesudah daftar habis — lanjutkan")
+                    try:
+                        self._play_next_autoplay()
+                    except Exception as e:
+                        print(f"[autoplay] lanjut sesudah habis gagal ({e})")
             finally:
                 self._fetching_recommendations = False
 
@@ -2720,12 +2770,52 @@ class TTUtilities(TeamTalk):
         else:
             self.doChangeStatus(self.bot_config['gender'], ttstr(""))
 
-    def _find_next_index(self):
+    def _is_played_this_session(self, title):
+        """True kalau `title` sudah diputar di sesi ini (ada di riwayat
+        putar player — judul yang _same_song dengan judul riwayat).
+        Dipakai supaya /n dan autoplay tidak mengulang lagu yang baru
+        saja diputar saat daftar dibalik ke awal (fix lagu diulang,
+        2 Des 2026)."""
+        try:
+            played = self.player.recent_history or {}
+        except (AttributeError, TypeError):
+            played = {}
+        if not title:
+            return False
+        for prev in played.keys():
+            if _same_song(title, prev):
+                return True
+        # Riwayat disk 500 lagu (autoplay_history): lagu yang sudah
+        # diputar lebih awal di sesi ini tapi sudah keluar dari
+        # recent_history (32 entri) tetap dihitung sudah diputar —
+        # kalau tidak, autoplay bisa balik ke lagu lama sesudah
+        # recent_history berputar (fix pengulangan, 2 Des 2026).
+        try:
+            hist = getattr(self.player, "autoplay_history", None)
+            if hist is not None and hist.contains(None, title, ""):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _next_different_index(self, allow_played=True):
         """Indeks lagu BERIKUTNYA yang lagunya BEDA dari lagu sekarang
-        di antrean aktif (acak kalau mode acak nyala). None kalau tidak
-        ada lagu beda lagi (akhir daftar / daftar kosong / cuma satu
-        lagu). Dipakai watchdog (lagu macet) — beda dengan tombol N
-        yang tetap memutar lagu berikutnya walau lagunya sama."""
+        di antrean aktif (acak kalau mode acak nyala). Dipakai /n,
+        autoplay, dan watchdog — urutan pilihan (fix lagu diulang,
+        2 Des 2026):
+        1. Maju (tanpa balik ke awal) ke lagu beda yang BELUM diputar
+           di sesi ini.
+        2. Kalau tidak ada: picu ambil rekomendasi di latar supaya
+           daftar bertambah, lalu cari lagu beda yang belum diputar di
+           SELURUH daftar (termasuk balik ke awal).
+        3. Kalau tetap tidak ada DAN allow_played=True: lagu beda
+           berikutnya (boleh yang sudah diputar) — putar keliling
+           seperti dulu, supaya tombol N tidak pernah diam.
+           Kalau allow_played=False (autoplay/watchdog): kembalikan
+           None — musik berhenti daripada mengulang lagu yang sudah
+           diputar di sesi ini (fix pengulangan murni-autoplay).
+        Kembalikan None kalau daftar kosong / tidak ada lagu beda sama
+        sekali (cuma satu lagu / semua varian lagu yang sama)."""
         try:
             results = self.player.search_results or []
         except (AttributeError, TypeError):
@@ -2734,20 +2824,72 @@ class TTUtilities(TeamTalk):
             return None
         total = len(results)
         try:
-            current_title = results[self.player.current_search_index].get("title", "")
+            current = self.player.current_search_index
+            current_title = results[current].get("title", "")
         except (IndexError, AttributeError, TypeError):
-            current_title = ""
+            return None
+
+        def _different(idx):
+            return not _same_song(
+                results[idx].get("title", ""), current_title)
+
+        def _different_unplayed(idx):
+            title = results[idx].get("title", "")
+            return (not _same_song(title, current_title)
+                    and not self._is_played_this_session(title))
+
+        # Urutan tanpa balik ke awal, lalu seluruh daftar (balik awal).
+        forward = list(range(current + 1, total))
+        wrapped = forward + list(range(0, current))
         if self.player.shuffle_mode == "on" and total > 1:
-            candidates = [idx for idx in range(total)
-                          if idx != self.player.current_search_index
-                          and not _same_song(results[idx].get("title", ""), current_title)]
-            if candidates:
-                return random.choice(candidates)
-        for step in range(1, total + 1):
-            idx = (self.player.current_search_index + step) % total
-            if not _same_song(results[idx].get("title", ""), current_title):
-                return idx
+            cand = [i for i in wrapped if _different_unplayed(i)]
+            if not cand:
+                try:
+                    self._maybe_fetch_recommendations()
+                except Exception:
+                    pass
+                # Fallback ke lagu yang sudah diputar cuma kalau
+                # allow_played (tombol /n). Autoplay/watchdog: tetap
+                # None supaya tidak mengulang (lagu baru datang lewat
+                # callback rekomendasi).
+                if allow_played:
+                    cand = [i for i in wrapped if _different(i)]
+            return random.choice(cand) if cand else None
+        for i in forward:
+            if _different_unplayed(i):
+                return i
+        # Mau balik ke awal: picu rekomendasi dulu supaya daftar
+        # bertambah dan tidak perlu mengulang lagu lama.
+        try:
+            self._maybe_fetch_recommendations()
+        except Exception:
+            pass
+        for i in wrapped:
+            if _different_unplayed(i):
+                return i
+        # Langkah 3 cuma kalau allow_played (tombol /n — pengguna
+        # menekan sendiri, jadi boleh balik ke lagu yang sudah
+        # diputar supaya N tidak diam). Autoplay/watchdog memanggil
+        # dengan allow_played=False: kalau tidak ada lagu beda yang
+        # belum diputar, kembalikan None (musik berhenti) daripada
+        # mengulang lagu sesi ini (fix pengulangan, 2 Des 2026).
+        if not allow_played:
+            return None
+        for i in wrapped:
+            if _different(i):
+                return i
         return None
+
+    def _find_next_index(self):
+        """Indeks lagu BERIKUTNYA yang lagunya BEDA dari lagu sekarang
+        di antrean aktif (acak kalau mode acak nyala). None kalau tidak
+        ada lagu beda lagi (akhir daftar / daftar kosong / cuma satu
+        lagu). Dipakai watchdog (lagu macet) — beda dengan tombol N
+        yang tetap memutar lagu berikutnya walau lagunya sama.
+        Watchdog juga tidak boleh mengulang lagu sesi ini
+        (allow_played=False): kalau tidak ada lagu beda yang belum
+        diputar, kembalikan None supaya _watchdog_next berhenti."""
+        return self._next_different_index(allow_played=False)
 
     def _on_watchdog_stuck(self):
         """Watchdog: lagu macet (time-pos diam >30 detik). Radio macet
@@ -2775,35 +2917,67 @@ class TTUtilities(TeamTalk):
     def _watchdog_next(self):
         """Lewati lagu yang macet ke lagu berikutnya (jalur watchdog).
         Kalau tidak ada lagu beda lagi, berhenti + PM."""
-        user_id = getattr(self, "_last_music_requester_id", None)
-        target = self._find_next_index()
-        if target is None:
-            # Akhir daftar — berhenti (on_playback_end cuma
-            # bersih-bersih karena _watchdog_stopping).
-            self._watchdog_stopping = True
-            self.player.stop()
-            if user_id:
-                self.privateMessage(user_id, "Lagunya macet dan daftarnya sudah habis, jadi musiknya berhenti dulu ya.")
-            return
-        results = self.player.search_results
-        self.loading_new_track = True
-        self.player.current_search_index = target
-        self.player.save_search_user()
-        next_link = results[target]['link']
-        next_title = results[target]['title']
-        self.player.current_link = next_link
-        self.player.stop()
-        self.enableVoiceTransmission(True)
-        self.player.play_stream(next_link, by_user=True)
-        if user_id:
-            self.privateMessage(user_id, f"Memutar: {next_title} \U0001f3b5")
-        self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} \U0001f3b5"))
-        self.loading_new_track = False
-        self._prefetch_upcoming()
+        # Dikunci _track_lock seperti N/B/autoplay (fix /n berulang):
+        # watchdog tidak boleh berebut ganti lagu dengan yang lain.
+        with self._track_lock:
+            user_id = getattr(self, "_last_music_requester_id", None)
+            target = self._find_next_index()
+            if target is None:
+                # Akhir daftar — berhenti (on_playback_end cuma
+                # bersih-bersih karena _watchdog_stopping).
+                self._watchdog_stopping = True
+                self.player.stop()
+                if user_id:
+                    self.privateMessage(user_id, "Lagunya macet dan daftarnya sudah habis, jadi musiknya berhenti dulu ya.")
+                return
+            results = self.player.search_results
+            self.loading_new_track = True
+            try:
+                self.player.current_search_index = target
+                self.player.save_search_user()
+                next_link = results[target]['link']
+                next_title = results[target]['title']
+                self.player.current_link = next_link
+                self.player.stop()
+                self.enableVoiceTransmission(True)
+                self.player.play_stream(next_link, by_user=True)
+                if user_id:
+                    self.privateMessage(user_id, f"Memutar: {next_title} \U0001f3b5")
+                self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_title} \U0001f3b5"))
+            finally:
+                self.loading_new_track = False
+            self._prefetch_upcoming()
 
     def on_playback_end(self):
         """Callback function to be called when playback ends."""
         if self.loading_new_track:
+            return
+
+        # Lagu yang berakhir BUKAN lagu yang sedang diputar (sudah
+        # diganti N/B/autoplay/watchdog/ulang sebelum event ini sampai
+        # — event mpv datang asinkron): jangan lanjut autoplay/ulang,
+        # karena lagu penggantinya sudah (atau sedang) diputar. Tanpa
+        # ini, /n yang ditekan cepat bisa memicu autoplay ekstra
+        # sesudah bendera loading_new_track keburu dibersihkan
+        # (fix /n berulang, 2 Des 2026). _play_start_link dicatat
+        # player di awal play_stream; current_link diganti ke lagu
+        # baru SEBELUM stop() di semua jalur ganti lagu.
+        try:
+            _start_link = getattr(self.player, "_play_start_link", None)
+            _current_link = getattr(self.player, "current_link", None)
+        except (AttributeError, TypeError):
+            _start_link = None
+            _current_link = None
+        if _start_link is not None and _start_link != _current_link:
+            return
+
+        # Fallback unduh-dulu sedang berjalan (stream gagal muat <10
+        # detik, player sedang mengunduh file lokalnya): tahan
+        # autoplay — lagu pengganti belum diputuskan, jadi event akhir
+        # ini bukan akhir lagu yang sebenarnya (fix ganti-ganti
+        # sendiri, 2 Des 2026). _play_downloaded yang menyelesaikan
+        # (putar file, atau gagal lalu end_callback normal).
+        if getattr(self.player, "_fallback_downloading", False):
             return
 
         # Dihentikan watchdog (radio macet / daftar habis): PM sudah
