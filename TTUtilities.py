@@ -192,6 +192,10 @@ class TTUtilities(TeamTalk):
         # = yang terakhir memerintah lagu (penerima PM watchdog).
         self.player.watchdog_callback = self._on_watchdog_stuck
         self._last_music_requester_id = None
+        # P2: Player memberi tahu (sekali per lagu) kalau fallback
+        # unduh dimulai / ekstraksi URL lambat — _on_player_status
+        # yang mengirim PM-nya ke peminta musik.
+        self.player.status_callback = self._on_player_status
         # Dihentikan watchdog (bukan pengguna): on_playback_end tidak
         # boleh lanjut autoplay/ulang — flag sekali pakai ini yang
         # membedakannya.
@@ -1834,7 +1838,7 @@ class TTUtilities(TeamTalk):
                 self.player.current_search_index = index
                 self.player.save_search_user()
                 self.player.current_link = link
-                self.player.stop()
+                self.player.stop_for_replace()
                 self.enableVoiceTransmission(True)
                 self.player.play_stream(link)
                 self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {title} 🎵"))
@@ -2329,7 +2333,7 @@ class TTUtilities(TeamTalk):
                             next_video_link = self.player.search_results[target]['link']
                             next_video_title = self.player.search_results[target]['title']
                             self.player.current_link = next_video_link
-                            self.player.stop()
+                            self.player.stop_for_replace()
                             self.enableVoiceTransmission(True)
                             self.player.play_stream(next_video_link, by_user=True)
                             self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
@@ -2365,7 +2369,7 @@ class TTUtilities(TeamTalk):
                             previous_video_link = self.player.search_results[self.player.current_search_index]['link']
                             previous_video_title = self.player.search_results[self.player.current_search_index]['title']
                             self.player.current_link = previous_video_link
-                            self.player.stop()
+                            self.player.stop_for_replace()
                             self.enableVoiceTransmission(True)
                             self.player.play_stream(previous_video_link, by_user=True)
                             self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
@@ -2616,7 +2620,7 @@ class TTUtilities(TeamTalk):
                 next_link = self.player.search_results[target]['link']
                 next_title = self.player.search_results[target]['title']
                 self.player.current_link = next_link
-                self.player.stop()
+                self.player.stop_for_replace()
                 self.enableVoiceTransmission(True)
                 self.player.play_stream(next_link)
                 if self.music_announce:
@@ -2689,6 +2693,19 @@ class TTUtilities(TeamTalk):
                     _t.start()
                     return
                 self.player.prefetch_tracks(upcoming)
+                # P4: hangatkan juga URL stream 2 lagu berikutnya
+                # (bersamaan dengan prefetch file) — kalau file
+                # prefetch terhapus sebelum giliran tiba, URL sudah
+                # ada di cache (6 jam) dan play_stream tidak perlu
+                # ekstraksi 16 detik. warm non-blocking + didedup
+                # (tidak ekstrak dua kali), jadi tidak menambah
+                # waktu tunggu lagu yang sedang bunyi.
+                for _item in upcoming:
+                    try:
+                        self.player.warm_stream_info(
+                            _item.get("link", ""))
+                    except Exception:
+                        pass
         except (AttributeError, TypeError):
             return
 
@@ -2962,6 +2979,25 @@ class TTUtilities(TeamTalk):
         diputar, kembalikan None supaya _watchdog_next berhenti."""
         return self._next_different_index(allow_played=False)
 
+    def _on_player_status(self, kind):
+        """P2: Player memberi tahu (sekali per lagu) — kirim PM singkat
+        ke peminta musik supaya dia tahu bot sedang bekerja, bukan
+        mati. Dipanggil dari thread Player/mpv/timer; privateMessage
+        aman dari thread latar (pola yang sama seperti watchdog)."""
+        try:
+            user_id = getattr(self, "_last_music_requester_id", None)
+            if not user_id:
+                return
+            if kind == "fallback_download":
+                text = "Lagu ini gagal dimuat langsung, gue unduh dulu sebentar ya, sabar 🎵"
+            elif kind == "extract_slow":
+                text = "Lagi nyiapin lagunya, bentar ya 🎵"
+            else:
+                return
+            self.privateMessage(user_id, text)
+        except Exception as e:
+            print(f"[player-status] PM gagal ({e})")
+
     def _on_watchdog_stuck(self):
         """Watchdog: lagu macet (time-pos diam >30 detik). Radio macet
         -> berhenti + PM; lagu biasa -> lewati ke lagu berikutnya + PM;
@@ -3009,7 +3045,7 @@ class TTUtilities(TeamTalk):
                 next_link = results[target]['link']
                 next_title = results[target]['title']
                 self.player.current_link = next_link
-                self.player.stop()
+                self.player.stop_for_replace()
                 self.enableVoiceTransmission(True)
                 self.player.play_stream(next_link, by_user=True)
                 if user_id:

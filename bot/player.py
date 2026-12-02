@@ -64,6 +64,21 @@ _BAD_TITLE_WORDS = re.compile(
     r"drakor|sandiwara|polisi|police|penyidikan|penyidik|investigation)\b"
 )
 
+# Kategori YouTube yang jelas-jelas BUKAN musik — dipakai gerbang Topic
+# sebagai penolak eksplisit. Cara MediaStreamer: podcast/talk itu
+# layanan terpisah (Podcast RSS / Apple Podcasts), bukan musik; di sini
+# dipakai sebagai jaring kedua supaya podcast/ceramah/berita tidak
+# lolos gerbang walau judulnya bersih. "Music" selalu menang atas
+# daftar ini (dicek dulu). Kategori lain (mis. "Entertainment",
+# "People & Blogs") tidak masuk daftar — banyak video klip resmi
+# berkategori itu, jadi tidak ditolak.
+_TOPIC_NON_MUSIC_CATEGORIES = frozenset({
+    "news & politics", "education", "science & technology",
+    "howto & style", "comedy", "gaming", "sports",
+    "autos & vehicles", "pets & animals", "travel & events",
+    "nonprofits & activism", "podcasts", "shows", "movies",
+})
+
 def _looks_like_song(title, duration=None):
     """Apakah hasil ini kelihatan seperti SATU lagu (cara Alpha Music
     Bot: _songlike)? Tolak judul yang menandakan video bukan-musik
@@ -301,6 +316,18 @@ def _artist_from_channel(channel):
     name = re.sub(r"\([^)]*\)", " ", name)
     name = "".join(c for c in name.lower() if c.isalnum() or c.isspace())
     return " ".join(name.split())
+
+def _channel_artist_in_title(title, chan_artist):
+    """Apakah nama artis channel muncul di judul (bentuk squash,
+    minimal 4 huruf)? Dipakai gerbang Topic: video resmi artis
+    biasanya mencantumkan nama artis di judul ('Hari Ini Engkau
+    Disana - Putri Gisella' di channel 'Putri Gisella'). Bentuk
+    squash membuat 'PUTRIGISELLA' (handle channel) tetap cocok
+    dengan 'Putri Gisella' di judul."""
+    sq_chan = _squash(chan_artist)
+    if len(sq_chan) < 4:
+        return False
+    return sq_chan in _squash(title)
 
 def _artist_from_title(title, channel=""):
     """Artis dari judul (4 tingkat, cara Parekoy): (1) artis channel
@@ -998,7 +1025,10 @@ _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 # pengguna (perintah, konfirmasi, filter, ranking, picker tetap sama).
 _PREFETCH_COUNT = 2                 # Berapa lagu berikutnya disiapkan.
 _PREFETCH_CACHE_DIR = "/tmp/ttutils-cache"  # Folder file lagu prefetch.
-_PREFETCH_KEEP = 3                  # Simpan 3 file cache terbaru saja.
+_PREFETCH_KEEP = 8                  # Simpan 8 file cache terbaru saja (P3:
+                                    # dulu 3 — file lagu yang gilirannya
+                                    # masih jauh sudah terhapus sebelum
+                                    # diputar, lalu harus ekstraksi 16 dtk).
 _STREAM_URL_TTL = 6 * 3600          # URL stream hasil ekstrak berlaku 6 jam.
 _PLAYLIST_MAX = 50                  # Maks lagu dari satu playlist yang masuk antrean.
 _FAVORITES_MAX = 100                # Maks lagu favorit yang disimpan.
@@ -2021,6 +2051,18 @@ class Player(mpv.MPV):
         self._play_start_link = None  # link lagu yang mulai diputar
         # (dipakai _on_idle_active untuk membedakan "stream gagal"
         # dari "pengguna pencet N/S" — lihat _on_idle_active).
+        # P1 (2 Des 2026, Emon: lagu ngulang-ulang) — penanda
+        # anti-fallback palsu. _play_attempted_link = link yang mpv
+        # SUDAH dicoba putar (diset sesudah self.play() kembali);
+        # event idle yang datang SEBELUM play() buat link ini (sisa
+        # stop() lagu sebelumnya) bukan kegagalan muat dan tidak
+        # boleh fallback. _expect_idle_from_stop = flag sekali-pakai
+        # dari stop_for_replace(): event idle pertama sesudah stop()
+        # yang disengaja ditelan (tanpa fallback/end) — kedaluwarsa
+        # 10 detik supaya tidak menelan kegagalan yang asli.
+        self._play_attempted_link = None
+        self._expect_idle_from_stop = False
+        self._expect_idle_from_stop_at = 0.0
         self.search_results = {}
         self.current_search_index = 0
         # Daftar pencarian PER PENGGUNA: username -> {"results": [...],
@@ -2060,6 +2102,14 @@ class Player(mpv.MPV):
         self._autoplay_fails = 0    # gagal pick berturut-turut (maks 3 lalu diam)
         self._topic_cache = {}      # video_id -> True/False/None (gerbang Topic)
         self.end_callback = None
+        # P2 — callback status ke TTUtilities (pola yang sama seperti
+        # end_callback/watchdog_callback): Player memanggil
+        # status_callback(kind) saat fallback unduh dimulai /
+        # ekstraksi lambat, TTUtilities yang mengirim PM-nya ke
+        # peminta musik. _status_notified = jenis PM yang sudah
+        # dikirim buat lagu ini (sekali per lagu supaya tidak nyepam).
+        self.status_callback = None
+        self._status_notified = set()
         # Watchdog lagu macet (batch 3): thread latar mengecek time-pos
         # mpv tiap 10 detik; kalau tidak maju >30 detik padahal sedang
         # memutar, watchdog_callback dipanggil (TTUtilities yang skip +
@@ -2932,12 +2982,13 @@ class Player(mpv.MPV):
             last = {"id": video_id, "title": "", "channel": "", "artist": ""}
         pick = self._picker.pick(last)
         if pick:
-            # Gerbang Topic: coba calon-calon terbaik berurutan (maks 4,
-            # skor minimal 15). Calon radio yang videoType-nya ATV/OMV
-            # sudah lolos dari sananya; calon lain dicek jenis videonya
-            # (channel '- Topic' atau kategori 'Music'). Kalau calon
-            # terbaik ditolak tapi calon berikut lolos, yang berikut
-            # yang dipakai — bukan yang terbaik.
+            # Gerbang Topic (longgar, cara MediaStreamer: percaya pada
+            # sumber/tipe penyedia): coba calon-calon terbaik berurutan
+            # (maks 4, skor minimal 15). Calon radio yang videoType-nya
+            # ATV/OMV sudah lolos dari sananya; calon lain dicek gerbang
+            # (channel '- Topic', kategori 'Music', ATAU channel resmi
+            # artis). Kalau calon terbaik ditolak tapi calon berikut
+            # lolos, yang berikut yang dipakai — bukan yang terbaik.
             chosen = None
             for score, why, cand in self._picker._ranked[:4]:
                 if score < 15:
@@ -2946,7 +2997,7 @@ class Player(mpv.MPV):
                         "MUSIC_VIDEO_TYPE_ATV", "MUSIC_VIDEO_TYPE_OMV"):
                     chosen = self._pick_dict(cand, score, why)
                     break
-                verdict = self._verify_topic(cand.video_id)
+                verdict = self._verify_topic(cand.video_id, cand)
                 if verdict is True:
                     chosen = self._pick_dict(cand, score, why)
                     break
@@ -3026,13 +3077,24 @@ class Player(mpv.MPV):
                     "link": f"https://www.youtube.com/watch?v={vid}"}
         return None
 
-    def _verify_topic(self, video_id):
+    def _verify_topic(self, video_id, cand=None):
         """Gerbang Topic buat SATU calon dari Mix/pencarian: apakah
-        video ini beneran lagu? True kalau channel/uploader-nya
-        berakhiran '- Topic' (trek resmi YouTube Music) atau
-        kategorinya 'Music'. False kalau terverifikasi bukan lagu.
-        None kalau tidak bisa dicek (error jaringan/ekstraksi).
-        Hasilnya di-cache di memori supaya tidak dicek berulang."""
+        video ini beneran lagu? Lolos kalau SALAH SATU:
+          - channel/uploader-nya berakhiran '- Topic' (trek resmi
+            YouTube Music), atau
+          - kategorinya 'Music', atau
+          - channel-nya channel RESMI artis (nama artis channel
+            cocok dengan artis kandidat / muncul di judul) — cara
+            MediaStreamer: percaya pada sumber/tipe penyedia, bukan
+            cuma nama channel '- Topic'. Lagu resmi dari channel
+            artis sendiri (mis. 'Hari Ini Engkau Disana' dari
+            Putri Gisella, 'Kau Bunuh Hatiku' dari Muhammad Rifai)
+            tidak boleh ditolak cuma karena bukan '- Topic'.
+        Ditolak kalau kategorinya jelas bukan-musik (podcast,
+        berita, ceramah, dll). None kalau tidak bisa dicek (error
+        jaringan/ekstraksi). Hasilnya di-cache di memori supaya
+        tidak dicek berulang (putusan hanya bergantung pada data
+        video itu sendiri, jadi aman di-cache per video_id)."""
         if not video_id:
             return None
         if video_id in self._topic_cache:
@@ -3041,18 +3103,56 @@ class Player(mpv.MPV):
         try:
             info = self._verify_ydl.extract_info(
                 f"https://www.youtube.com/watch?v={video_id}", download=False)
-            channel = ((info or {}).get("uploader")
-                       or (info or {}).get("channel") or "")
+            info = info or {}
+            channel = ((info.get("uploader")
+                        or info.get("channel") or ""))
+            title = info.get("title") or ""
             if channel.strip().endswith("- Topic"):
                 verdict = True
             else:
-                cats = (info or {}).get("categories") or []
-                verdict = any(str(c).lower() == "music" for c in cats)
+                cats = [str(c).lower()
+                        for c in (info.get("categories") or [])]
+                if any(c == "music" for c in cats):
+                    verdict = True
+                elif any(c in _TOPIC_NON_MUSIC_CATEGORIES for c in cats):
+                    verdict = False
+                else:
+                    verdict = self._is_official_artist_video(
+                        channel, title, cand)
         except Exception as e:
             print(f"[autoplay] verifikasi Topic {video_id} gagal ({e})")
             verdict = None
         self._topic_cache[video_id] = verdict
         return verdict
+
+    def _is_official_artist_video(self, channel, title, cand):
+        """Apakah video ini dari channel RESMI artisnya? Lolos kalau
+        nama artis channel cocok dengan artis kandidat, atau muncul
+        di judul. Dipakai gerbang Topic supaya lagu resmi dari
+        channel artis (bukan '- Topic') tidak ditolak. Podcast/talk
+        tetap ditolak oleh filter judul di picker (_looks_like_song)
+        + kategori non-musik di gerbang ini; channel yang namanya
+        sendiri mengandung kata bukan-musik (podcast, talk show,
+        berita, ceramah, dll) tidak pernah dianggap channel resmi
+        artis. Sengaja TIDAK memakai 'channel kandidat == channel
+        hasil ekstrak' sebagai bukti — itu cuma konsistensi, bukan
+        bukti musik (talk show pun konsisten dengan channel-nya)."""
+        if _BAD_TITLE_WORDS.search(channel or ""):
+            return False
+        if "talkshow" in _squash(channel):
+            return False
+        chan_artist = _artist_from_channel(channel)
+        if not chan_artist:
+            return False
+        if cand is not None:
+            if cand.artist and _same_artist(chan_artist, cand.artist):
+                return True
+            if _channel_artist_in_title(cand.title or title, chan_artist):
+                return True
+        else:
+            if _channel_artist_in_title(title, chan_artist):
+                return True
+        return False
 
     def _picker_fetch(self, kind, target, count):
         """Fetcher buat picker: 'mix' (URL Mix yt-dlp flat), 'search'
@@ -3348,17 +3448,28 @@ class Player(mpv.MPV):
                 self._prefetch_busy = False
 
     def _prefetch_cleanup(self):
-        """Hapus file cache lama; simpan 3 file terbaru saja (file yang
-        sedang diputar termasuk yang terbaru, jadi aman)."""
+        """Hapus file cache lama; simpan 8 file terbaru saja (file yang
+        sedang diputar termasuk yang terbaru, jadi aman). Entri memori
+        file yang dihapus ikut dibersihkan (P3) supaya tidak ada entri
+        'hantu' — dulu _take_prefetched mengira file masih siap lalu
+        jatuh ke ekstraksi 16 detik karena file di disk sudah tidak
+        ada."""
         try:
             files = sorted(
                 glob.glob(os.path.join(_PREFETCH_CACHE_DIR, "*.*")),
                 key=lambda p: os.path.getmtime(p))
+            removed = set()
             for old in files[:-_PREFETCH_KEEP]:
                 try:
                     os.remove(old)
+                    removed.add(old)
                 except OSError:
                     pass
+            if removed:
+                with self._prefetch_lock:
+                    for vid in [v for v, e in self._prefetched.items()
+                                if e.get("file") in removed]:
+                        del self._prefetched[vid]
         except OSError:
             pass
 
@@ -3376,6 +3487,34 @@ class Player(mpv.MPV):
         File di disk dibiarkan; cleanup berkala menghapusnya."""
         with self._prefetch_lock:
             self._prefetched.clear()
+
+    def stop_for_replace(self):
+        """Berhenti untuk DIGANTI lagu lain (/n, /b, autoplay,
+        watchdog, ulang) — BUKAN berhenti total (/s). Menandai bahwa
+        event idle mpv yang datang sesudah stop() ini adalah gema
+        stop() yang disengaja, bukan kegagalan muat lagu pengganti:
+        _on_idle_active menelan event itu sekali (tanpa fallback,
+        tanpa end_callback). Jalur berhenti total (/s, radio macet,
+        daftar habis) memakai stop() biasa supaya event akhirnya
+        tetap diproses."""
+        self._expect_idle_from_stop = True
+        self._expect_idle_from_stop_at = time.time()
+        self.stop()
+
+    def _notify_status(self, kind):
+        """Beri tahu TTUtilities sekali per lagu (P2): kind =
+        'fallback_download' (fallback unduh dimulai) atau
+        'extract_slow' (ekstraksi URL >5 detik). TTUtilities yang
+        mengirim PM-nya ke peminta musik."""
+        try:
+            if kind in self._status_notified:
+                return
+            self._status_notified.add(kind)
+            cb = getattr(self, "status_callback", None)
+            if cb is not None:
+                cb(kind)
+        except Exception:
+            pass
 
     def play_stream(self, link, by_user=False, is_radio=False):
         """Plays the audio stream using yt_dlp. by_user=True kalau lagu
@@ -3395,6 +3534,8 @@ class Player(mpv.MPV):
             # Dicatat di AWAL (sebelum prefetch/ekstrak) supaya jeda
             # ekstrak yang lambat tidak membuat guard ketinggalan.
             self._play_start_link = link
+            # P2: lagu baru mulai — reset penanda PM sekali-per-lagu.
+            self._status_notified = set()
             # Radio (/radio) atau stream audio langsung: tandai supaya
             # fallback unduh + on_playback_end tidak salah jalan.
             self._current_is_radio = bool(is_radio)
@@ -3414,7 +3555,18 @@ class Player(mpv.MPV):
                 self._media_title = info['title']
             else:
                 # Jalur biasa: ekstrak URL stream (pakai cache fix 3).
-                info = self._extract_stream_info(link)
+                # P2: kalau ekstraksi lambat (>5 detik), beri tahu
+                # peminta musik sekali lewat PM (timer latar —
+                # dibatalkan kalau ekstraksi selesai duluan) supaya
+                # dia tahu bot sedang bekerja, bukan mati.
+                _slow_timer = threading.Timer(
+                    5.0, lambda: self._notify_status("extract_slow"))
+                _slow_timer.daemon = True
+                _slow_timer.start()
+                try:
+                    info = self._extract_stream_info(link)
+                finally:
+                    _slow_timer.cancel()
                 # Pengaman: kalau yang diekstrak ternyata playlist/channel (mis.
                 # lewat /u dengan tautan channel), ambil video pertamanya saja
                 # supaya tidak mengekstrak puluhan video dan tidak bunyi.
@@ -3432,11 +3584,12 @@ class Player(mpv.MPV):
             self._watchdog_last_pos = None
             self._watchdog_last_pos_time = None
             self._watchdog_fired = False
-            # Catat waktu mulai + info lagu supaya kalau mpv gagal memuat
-            # stream-nya diam-diam (mis. YouTube 403 karena mpv tidak
-            # mengirim cookies), _on_idle_active bisa mencoba fallback
-            # unduh-dulu. Tanpa ini, lagu gagal tanpa suara dan tanpa error.
-            self._play_start_time = time.time()
+            # P1: _play_start_time TIDAK dicatat di sini lagi — dulu
+            # dicatat sebelum mpv.play(), sehingga event idle dari
+            # stop() lagu sebelumnya yang datang terlambat terlihat
+            # seperti "lagu baru gagal dalam 0,0 detik" (fallback
+            # palsu -> lagu ngulang). Dicatat sesudah self.play()
+            # di bawah (sukses maupun gagal — lihat except).
             self._current_info = info
             self._download_fallback_tried = False
             self._fallback_downloading = False
@@ -3449,7 +3602,23 @@ class Player(mpv.MPV):
                 print(f"[player] mpv.play mulai")
                 self.play(direct_link)
                 print(f"[player] mpv.play kembali (tidak blokir)")
+                # P1 (utama): catat waktu mulai SETELAH mpv.play()
+                # berhasil — event idle dari stop() lagu sebelumnya
+                # yang datang sebelum play() ini masih menghitung
+                # dari waktu mulai lagu LAMA (besar), jadi tidak
+                # terlihat seperti "lagu baru gagal dalam 0,0
+                # detik". Sekaligus tandai link ini SUDAH dicoba
+                # putar (dipakai _on_idle_active).
+                self._play_start_time = time.time()
+                self._play_attempted_link = link
             except Exception as stream_err:
+                # mpv.play() gagal — catat juga supaya logika
+                # sesudahnya konsisten (lihat diagnosis P1):
+                # play() SUDAH dicoba (walau gagal), jadi event
+                # idle sesudah ini milik percobaan ini, bukan
+                # gema stop() lagu sebelumnya.
+                self._play_start_time = time.time()
+                self._play_attempted_link = link
                 # mpv menolak URL stream-nya (mis. URL manifest/HLS YouTube):
                 # fallback ke unduh-dulu-putar-file-lokal — KECUALI radio /
                 # stream audio langsung (tak berujung, tidak bisa diunduh).
@@ -3509,6 +3678,14 @@ class Player(mpv.MPV):
         # (fix ganti-ganti sendiri, 2 Des 2026). Dibersihkan di
         # finally (sukses maupun gagal).
         self._fallback_downloading = True
+        # P1: fallback ini yang sedang berjalan — event idle lain
+        # yang datang selama unduhan tidak boleh memicu fallback
+        # bersarang (unduh ulang lagu yang sama).
+        self._download_fallback_tried = True
+        # P2: beri tahu peminta musik sekali (PM) bahwa lagu ini
+        # gagal dimuat langsung dan sedang diunduh dulu — supaya
+        # dia tahu bot sedang bekerja, bukan mati.
+        self._notify_status("fallback_download")
         try:
             self.download_ydl.download([link])
             # Cari file hasil unduhan (ekstensi mengikuti format yang didapat).
@@ -3532,6 +3709,8 @@ class Player(mpv.MPV):
             # sama seperti jalur stream).
             self._apply_audio_chain(duration=info.get("duration"))
             self.play(local_file)
+            # P1: file lokal ini SUDAH dicoba putar.
+            self._play_attempted_link = link
         finally:
             self._fallback_downloading = False
 
@@ -3551,6 +3730,40 @@ class Player(mpv.MPV):
     def _on_idle_active(self, name, value):
         """Callback function for 'idle-active' property change."""
         if value is True and self.is_playing:
+            # P1 (B): event idle pertama sesudah stop_for_replace()
+            # adalah gema stop() yang disengaja (/n, /b, autoplay,
+            # watchdog, ulang) — telan sekali, tanpa fallback dan
+            # tanpa end_callback (lagu pengganti sudah diputuskan).
+            # Kedaluwarsa 10 detik: kalau flag sudah basi (stop
+            # tanpa event — mis. mpv memang sudah idle), event ini
+            # diperlakukan seperti biasa supaya kegagalan yang asli
+            # tidak ikut tertelan.
+            if getattr(self, "_expect_idle_from_stop", False):
+                _age = time.time() - getattr(
+                    self, "_expect_idle_from_stop_at", 0.0)
+                self._expect_idle_from_stop = False
+                if _age <= 10.0:
+                    return
+            # P1 (C): event idle yang datang SEBELUM mpv.play() buat
+            # link ini (sisa stop() lagu sebelumnya — mis. /n ditekan
+            # <10 detik sesudah lagu mulai, saat _play_start_time lama
+            # masih <10 detik) bukan kegagalan muat: telan tanpa
+            # fallback dan tanpa end_callback.
+            if getattr(self, "_play_attempted_link", None) != getattr(
+                    self, "current_link", None):
+                return
+            # P1: fallback unduh-dulu sedang BERJALAN (dimulai dari
+            # play_stream karena mpv.play() gagal) — event idle ini
+            # bukan akhir lagu, jadi telan tanpa fallback baru dan
+            # tanpa tail is_playing=False/end_callback;
+            # _play_downloaded yang menyelesaikan (putar file, atau
+            # gagal). Penjaga ini HARUS sebelum blok fallback di
+            # bawah: kalau tidak, event yang sama memicu fallback
+            # bersarang. Tanpa ini juga, is_playing jadi False di
+            # tengah unduhan dan autoplay berhenti sesudah lagu
+            # fallback itu habis.
+            if getattr(self, "_fallback_downloading", False):
+                return
             # Kalau lagu berhenti dalam < 10 detik sesudah mulai, itu
             # hampir pasti mpv gagal memuat stream-nya diam-diam (mis.
             # YouTube 403 — mpv tidak mengirim cookies seperti yt-dlp).
