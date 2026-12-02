@@ -10,4 +10,5 @@ deep_translator
 yt_dlp
 youtube-search-python
 yt-dlp-ejs
+bgutil-ytdlp-pot-provider==2.0.2
 ytmusicapi

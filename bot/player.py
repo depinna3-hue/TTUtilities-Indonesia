@@ -1976,6 +1976,33 @@ _COOKIES_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cookies.txt")
 _YDL_COOKIES = {"cookiefile": _COOKIES_PATH} if os.path.exists(_COOKIES_PATH) else {}
 
+
+def _read_visitor_data_from_cookies():
+    """Baca VISITOR_INFO1_LIVE (visitor_data) dari cookies.txt saat runtime.
+
+    visitor_data = pengenal sesi YouTube yang dipakai yt-dlp buat minta
+    PO Token ke provider bgutil (token diikat ke sesi ini). Dibaca dari
+    cookies.txt (BUKAN hardcode) supaya kalau cookies diganti, nilainya
+    ikut baru. Return None kalau cookies.txt tidak ada / cookie tidak
+    ketemu — yt-dlp lalu mengambil visitor_data sendiri dari ytcfg saat
+    ekstraksi (jalur normal). Catatan: data_sync_id (pengenal sesi login)
+    TIDAK ada di cookies.txt — itu adanya di ytcfg halaman YouTube dan
+    diambil otomatis oleh yt-dlp saat ekstraksi; jadi tidak dibaca di
+    sini dan tidak di-hardcode.
+    """
+    try:
+        with open(_COOKIES_PATH, encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                parts = line.split('\t')
+                if len(parts) >= 7 and parts[5] == 'VISITOR_INFO1_LIVE':
+                    return parts[6] or None
+    except OSError:
+        pass
+    return None
+
 # Klien player YouTube yang dipakai buat ekstraksi stream/unduhan
 # (perbaikan lambat, 1 Des 2026 — Emon: "lambat saat memutar lagu").
 # AKAR: Nadia memakai cookies → yt-dlp menganggap "authenticated" →
@@ -2013,12 +2040,43 @@ _YDL_COOKIES = {"cookiefile": _COOKIES_PATH} if os.path.exists(_COOKIES_PATH) el
 # 850) sehingga tidak ada fallback kalau QuickJS gagal — butuh
 # keputusan + tes live terpisah. Lihat juga _extract_stream_info
 # (warm lagu #1 sesudah ranking).
+# PO Token via provider bgutil (2 Des 2026 — SEMUA video gagal "Video
+# unavailable", log Railway 13:21 WIB: "web_music client https formats
+# require a GVS PO Token which was not provided"). YouTube minta PO Token
+# (bukti permintaan dari browser asli) buat memutar video; tanpa itu
+# YouTube menolak semua format video. CARA KERJA (bukan token statis):
+# plugin bgutil-ytdlp-pot-provider (pip, di requirements.txt) mendaftar
+# sebagai provider PO Token di yt-dlp; tiap kali yt-dlp butuh token,
+# framework-nya memanggil provider itu, provider menjalankan script
+# generate_once.js pakai node (server_home di bawah) dengan
+# innertube_context sesi saat ini (berisi visitor_data/data_sync_id dari
+# cookies + ytcfg) — token dibuat dinamis, di-cache yt-dlp berjam-jam.
+# Karena itu TIDAK ADA 'po_token' statis di sini: token statis kedaluwarsa
+# dalam hitungan jam dan akan mematikan provider (kalau po_token statis
+# diisi, yt-dlp memakai itu dan TIDAK memanggil provider). Yang diatur
+# di sini hanya LOKASI script provider + visitor_data dari cookies.
+# 'player_client' dan 'player_skip' TIDAK diubah.
 _YDL_PLAYER_EXTRACTOR_ARGS = {
     'youtube': {
         'player_client': ['web_music', 'web'],
         'player_skip': ['configs'],
     },
+    # Lokasi kode server bgutil di image (dipasang Dockerfile ke
+    # /root/bgutil-ytdlp-pot-provider/server, lalu npm ci + npx tsc).
+    # Plugin membaca server_home ini buat menemukan build/generate_once.js.
+    # Tanpa argumen ini plugin memakai bawaan ~/bgutil-ytdlp-pot-provider
+    # /server (sama saja di image ini), tapi eksplisit lebih aman kalau
+    # $HOME berubah.
+    'youtubepot-bgutilscript': {
+        'server_home': ['/root/bgutil-ytdlp-pot-provider/server'],
+    },
 }
+# visitor_data (VISITOR_INFO1_LIVE) dari cookies.txt — pengenal sesi buat
+# PO Token; dibaca saat runtime (bukan hardcode). Hanya ditambahkan
+# kalau ketemu di cookies.
+_visitor_data = _read_visitor_data_from_cookies()
+if _visitor_data:
+    _YDL_PLAYER_EXTRACTOR_ARGS['youtube']['visitor_data'] = [_visitor_data]
 
 # Runtime JS buat tantangan sig/n YouTube: QuickJS ganti Deno
 # (PERCOBAAN, 2 Des 2026 — Emon: "coba dulu aja, jangan langsung
@@ -2248,6 +2306,10 @@ class Player(mpv.MPV):
             'noplaylist': True,
             'skip_download': True,
             'socket_timeout': 15,
+            # PO Token (2 Des 2026): verifikasi gerbang Topic juga ekstrak
+            # info video lengkap — kalau YouTube minta PO Token di sini,
+            # provider bgutil harus tersedia (sama seperti jalur putar).
+            'extractor_args': _YDL_PLAYER_EXTRACTOR_ARGS,
             'js_runtimes': _YDL_JS_RUNTIMES,
             **_YDL_COOKIES,
         })
