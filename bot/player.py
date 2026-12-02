@@ -1,10 +1,13 @@
 import glob
+import json
 import math
 import mpv
 import os
 import random
 import re
 import requests
+import shutil
+import subprocess
 import threading
 import time
 from bot.config_handler import ConfigHandler
@@ -1976,6 +1979,48 @@ _COOKIES_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cookies.txt")
 _YDL_COOKIES = {"cookiefile": _COOKIES_PATH} if os.path.exists(_COOKIES_PATH) else {}
 
+# Helper Deno youtubei.js (yt-helper-deno/yt.mjs) — jalur ekstraksi URL
+# stream pengganti yt-dlp (3 Des 2026). AKAR: YouTube memblokir IP
+# datacenter Railway, jadi yt-dlp gagal 403 walau cookies segar; helper
+# Deno (port sidecar MediaStreamer) mengambil URL m4a itag 140 lewat
+# klien MWEB → WEB_CREATOR → YTMUSIC lalu VISIONOS → TV_SIMPLY →
+# YTMUSIC dan TERBUKTI jalan dari IP Railway yang sama (bot Rust).
+# Hanya sumber URL yang diganti — URL hasil helper tetap dimainkan
+# mpv seperti biasa (rantai audio tidak berubah). Kalau helper gagal,
+# fallback ke yt-dlp seperti semula.
+_DENO_BIN = shutil.which("deno") or "/usr/local/bin/deno"
+_DENO_HELPER = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "yt-helper-deno", "yt.mjs")
+_DENO_TIMEOUT = 120  # detik; jangan sampai hang
+
+
+def _deno_stream_url(video_id):
+    """Ambil URL stream lewat helper Deno youtubei.js. Kembalikan dict
+    {url, title, artist, duration} atau None kalau gagal. Tidak pernah
+    raise."""
+    if not video_id or not os.path.exists(_DENO_HELPER):
+        return None
+    try:
+        proc = subprocess.run(
+            [_DENO_BIN, "run", "--allow-all", _DENO_HELPER,
+             "--cookies", _COOKIES_PATH, "stream", video_id],
+            capture_output=True, text=True, timeout=_DENO_TIMEOUT)
+    except Exception as e:
+        print(f"[deno] stream gagal {video_id} ({e})")
+        return None
+    try:
+        data = json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except Exception:
+        print(f"[deno] stream {video_id}: stdout bukan JSON")
+        return None
+    if not isinstance(data, dict) or not data.get("ok") or not data.get("url"):
+        print(f"[deno] stream {video_id} gagal: {(data or {}).get('error', '?')}")
+        return None
+    return {"url": data["url"], "title": data.get("title") or "",
+            "artist": data.get("artist") or "",
+            "duration": data.get("duration_secs")}
+
 
 def _read_visitor_data_from_cookies():
     """Baca VISITOR_INFO1_LIVE (visitor_data) dari cookies.txt saat runtime.
@@ -3569,6 +3614,18 @@ class Player(mpv.MPV):
 
         def _warm():
             try:
+                # Jalur Deno dulu (3 Des 2026): helper youtubei.js
+                # mengambil URL stream walau IP Railway diblokir yt-dlp.
+                deno = _deno_stream_url(vid)
+                if deno:
+                    info = {"url": deno["url"], "title": deno["title"],
+                            "id": vid, "protocol": "https", "ext": "m4a",
+                            "duration": deno["duration"], "_type": "video",
+                            "channel": deno["artist"],
+                            "artist": deno["artist"]}
+                    self._cache_stream_info(vid, info)
+                    print(f"[player] warm URL stream siap (Deno): {vid}")
+                    return
                 info = self._warm_ydl.extract_info(link, download=False)
                 self._cache_stream_info(vid, info)
                 print(f"[player] warm URL stream siap: {vid}")
@@ -3608,6 +3665,18 @@ class Player(mpv.MPV):
             if hit and hit.get("expires", 0) > time.time():
                 print(f"[player] cache URL stream dipakai: {vid}")
                 return dict(hit["info"])
+            # Jalur Deno dulu (3 Des 2026): helper youtubei.js
+            # mengambil URL stream walau IP Railway diblokir yt-dlp.
+            # Gagal → fallback ke yt-dlp seperti semula.
+            deno = _deno_stream_url(vid)
+            if deno:
+                info = {"url": deno["url"], "title": deno["title"],
+                        "id": vid, "protocol": "https", "ext": "m4a",
+                        "duration": deno["duration"], "_type": "video",
+                        "channel": deno["artist"], "artist": deno["artist"]}
+                self._cache_stream_info(vid, info)
+                return info
+            print("[player] helper Deno gagal; fallback ke yt-dlp")
             return self._extract_with_dedup(link, vid, self.ydl)
         info = self.ydl.extract_info(link, download=False)
         return info
