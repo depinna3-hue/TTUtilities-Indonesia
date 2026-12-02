@@ -21,7 +21,7 @@ import paramiko
 import wikipedia
 import langdetect
 from gtts import gTTS
-from msspeech import MSSpeech
+import edge_tts
 import asyncio
 import ast
 from deep_translator import GoogleTranslator
@@ -56,6 +56,57 @@ if not os.path.exists("files"):
 # dan N yang ditekan cepat membatalkan timer lama lalu menjadwalkan
 # ulang — jadi prefetch selalu untuk lagu berikutnya yang sekarang.
 _PREFETCH_START_DELAY_SECS = 10
+
+# Suara bawaan TTS (pilihan Emon 2 Des 2026): Gadis, sama seperti
+# Nadia Security dulu — katanya lebih keras dari suara lama.
+_DEFAULT_TTS_VOICE = "id-ID-GadisNeural"
+
+
+class EdgeTTSEngine:
+    """Adapter Edge TTS (library edge-tts) dengan interface yang sama
+    seperti MSSpeech lama, supaya _speak/_list_voices tidak perlu
+    diubah pemanggilnya: set_voice/set_rate/set_pitch/set_volume,
+    synthesize(teks, path) async -> byte tertulis, dan
+    get_voices_list() async -> list dict ShortName/Locale/FriendlyName.
+
+    Menggantikan MSSpeech (2 Des 2026): token MSSpeech ditolak
+    Microsoft (HTTP 403 di speech.platform.bing.com) sehingga /say
+    gagal tanpa balasan. edge-tts memakai jalur WebSocket Edge yang
+    sama seperti Nadia Security dulu (suara Gadis).
+    """
+
+    def __init__(self, voice=_DEFAULT_TTS_VOICE):
+        self._voice = voice
+        self._rate = 0
+        self._pitch = 0
+        self._volume = 1.0
+
+    async def set_voice(self, name):
+        self._voice = name
+
+    async def set_rate(self, rate):
+        self._rate = int(rate)
+
+    async def set_pitch(self, pitch):
+        # edge-tts hanya mendukung pitch -50..+50 Hz, padahal /pitch
+        # menerima -100..100 — clamp supaya tidak ditolak server.
+        self._pitch = max(-50, min(50, int(pitch)))
+
+    async def set_volume(self, volume):
+        self._volume = float(volume)
+
+    async def synthesize(self, text, path):
+        rate = f"{self._rate:+d}%"
+        pitch = f"{self._pitch:+d}Hz"
+        volume = f"{int((self._volume - 1.0) * 100):+d}%"
+        communicate = edge_tts.Communicate(
+            text, voice=self._voice, rate=rate, pitch=pitch, volume=volume)
+        await communicate.save(path)
+        return os.path.getsize(path)
+
+    async def get_voices_list(self):
+        return await edge_tts.list_voices()
+
 
 class TTUtilities(TeamTalk):
     config_handler = ConfigHandler()
@@ -103,7 +154,7 @@ class TTUtilities(TeamTalk):
         self.user_translation_cooldowns = {}
         self.char_limit_mode=None
         self.blacklist_mode=None
-        self.speech_engine = MSSpeech()
+        self.speech_engine = EdgeTTSEngine()
         self.user_speech_settings = {}
         self.speech_thread = None
         self.voice_thread = None
@@ -1055,7 +1106,7 @@ class TTUtilities(TeamTalk):
                     else:
                         tts = gTTS(text=text_to_speak, lang=detected_lang)
                         tts.save(os.path.join("files", filename))
-                        self.privateMessage(user_id, f"Bahasa yang terdeteksi ({detected_lang}) tidak tersedia di MSSpeech, memakai gTTS.")
+                        self.privateMessage(user_id, f"Bahasa yang terdeteksi ({detected_lang}) tidak tersedia di Edge TTS, memakai gTTS.")
                         streamer = TeamTalk5.VideoCodec()
                         streamer.nCodec = 1
                         user = self.getUser(user_id)
@@ -1070,7 +1121,7 @@ class TTUtilities(TeamTalk):
                     self.privateMessage(user_id, "Deteksi bahasa gagal. Memakai suara bawaan.")
 
             if voice_name is None:
-                await self.speech_engine.set_voice("en-US-JennyNeural")
+                await self.speech_engine.set_voice("id-ID-GadisNeural")
             else:
                 await self.speech_engine.set_voice(voice_name)
             if rate != 0:
@@ -1080,7 +1131,30 @@ class TTUtilities(TeamTalk):
             if volume != 1.0:
                 await self.speech_engine.set_volume(volume)
 
-            bytes_written = await self.speech_engine.synthesize(text_to_speak, os.path.join("files", filename))
+            # Sintesis utama via Edge TTS (suara Gadis). Kalau gagal
+            # (mis. Microsoft menolak seperti 403 MSSpeech 2 Des 2026),
+            # jatuh ke gTTS supaya suara tetap keluar — jangan diam
+            # tanpa balasan seperti dulu.
+            bytes_written = 0
+            try:
+                bytes_written = await self.speech_engine.synthesize(text_to_speak, os.path.join("files", filename))
+            except Exception:
+                bytes_written = 0
+            if bytes_written <= 0:
+                self.privateMessage(user_id, "Edge TTS gagal, memakai gTTS.")
+                try:
+                    fallback_lang = "id"
+                    if lang_detection:
+                        try:
+                            fallback_lang = langdetect.detect(text_to_speak)
+                        except Exception:
+                            fallback_lang = "id"
+                    tts = gTTS(text=text_to_speak, lang=fallback_lang)
+                    tts.save(os.path.join("files", filename))
+                    bytes_written = os.path.getsize(os.path.join("files", filename))
+                except Exception:
+                    self.privateMessage(user_id, "Maaf, suara gagal dibuat, coba lagi nanti.")
+                    return
 
             if bytes_written > 0:
                 streamer = TeamTalk5.VideoCodec()
@@ -1092,7 +1166,7 @@ class TTUtilities(TeamTalk):
                 else:
                     pass  # Handle cases where bot and user are not in the same channel
 
-        except (ValueError, langdetect.lang_detect_exception.LangDetectException) as e:
+        except Exception as e:
             self.privateMessage(user_id, f"Maaf, terjadi kesalahan: {e}")
 
     def list_voices_thread(self, textmessage: TextMessage):
