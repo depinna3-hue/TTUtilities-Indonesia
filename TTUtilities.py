@@ -885,6 +885,9 @@ class TTUtilities(TeamTalk):
                 elif first_word == "radio":
                     self.handle_radio(textmessage)
                     return
+                elif first_word == "video":
+                    self.handle_video(textmessage)
+                    return
                 elif first_word == "help":
                     self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
                 Oleh tim Blind Masters
@@ -1088,6 +1091,9 @@ class TTUtilities(TeamTalk):
             self.handle_speed(textmessage)
         elif textmessage.szMessage.startswith(ttstr("/radio")):
             self.handle_radio(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/video")):
+            # HARUS sebelum "/v" (volume) di bawah — "/video" diawali "/v".
+            self.handle_video(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
             self.handle_seek_forward(textmessage)
         elif textmessage.szMessage.startswith(ttstr("-")):
@@ -2184,10 +2190,134 @@ class TTUtilities(TeamTalk):
         self.enableVoiceTransmission(True)
         self.player.play_stream(url, by_user=True, is_radio=True)
         self.player._media_title = f"Radio {name}"
-        self.player._current_track = {"id": "", "title": f"Radio {name}",
-                                      "channel": "Radio", "artist": ""}
+        # MODE TERPISAH: radio TIDAK jadi _current_track (lagu
+        # sekarang) — _current_track tetap lagu musik terakhir,
+        # supaya radio tidak mencemari picker/riwayat/lirik musik.
+        # (Dulu di sini _current_track diisi "Radio {name}".)
         self.privateMessage(textmessage.nFromUserID, f"Memutar radio: {name} \U0001f4fb")
         self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar radio: {name}"))
+
+    def _play_video_index(self, index, announce=True):
+        """Putar video di antrean video pada `index` (dipakai /video,
+        /n, /b, dan lanjut otomatis saat video habis). Kembalikan
+        True kalau berhasil diputar, False kalau indeks tidak valid.
+        Video diputar dengan is_video=True — TIDAK menyentuh keadaan
+        musik (seed picker, riwayat autoplay, recent_history).
+        announce=True: PM "Memutar video: ..." ke peminta terakhir;
+        False: cuma ubah status (dipakai lanjut otomatis supaya
+        tidak nyepam PM tiap video)."""
+        try:
+            results = self.player.video_results or []
+            if not results or not (0 <= index < len(results)):
+                return False
+            item = results[index]
+            link = item.get("link", "")
+            title = item.get("title", "")
+            if not link:
+                return False
+            self.player.video_index = index
+            self.player.current_link = link
+            self.loading_new_track = True
+            try:
+                if getattr(self.player, "is_playing", False):
+                    self.player.stop_for_replace()
+                self.enableVoiceTransmission(True)
+                self.player.play_stream(link, by_user=True, is_video=True)
+            finally:
+                self.loading_new_track = False
+            shown = self.player._media_title or title
+            if announce:
+                user_id = getattr(self, "_last_music_requester_id", None)
+                if user_id:
+                    try:
+                        self.privateMessage(user_id, f"Memutar video: {shown} 🎬")
+                    except Exception:
+                        pass
+            self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar video: {shown}"))
+            return True
+        except (AttributeError, TypeError, IndexError):
+            return False
+
+    def _play_next_video(self, announce=True):
+        """Lanjut ke video berikutnya di antrean video (dipakai saat
+        video habis sendiri dan /n mode video). Kembalikan True kalau
+        ada video berikutnya dan berhasil diputar, False kalau antrean
+        video sudah habis (musik TIDAK dilanjutkan — mode video
+        berhenti sendiri, tanpa autoplay musik; dan video TIDAK
+        diulang ke awal supaya tidak mengulang-ulang)."""
+        try:
+            results = self.player.video_results or []
+            nxt = self.player.video_index + 1
+            if not results or nxt >= len(results):
+                return False
+            return self._play_video_index(nxt, announce=announce)
+        except (AttributeError, TypeError):
+            return False
+
+    def handle_video(self, textmessage: TextMessage):
+        """Video YouTube biasa (/video): MODE VIDEO terpisah dari musik
+        (2 Des 2026, perintah Emon "Sediakan juga ya layanan video
+        YouTube" — takut ada yang mau muter video tapi tidak ada
+        layanannya). /video (tanpa argumen) tampilkan antrean video +
+        cara pakai; /video <kata kunci> cari video YouTube biasa lalu
+        putar yang pertama (antrean = hasil pencarian, BUKAN antrean
+        musik); /video <tautan YouTube> putar tautan itu sebagai video.
+        Video boleh apa saja (ceramah, podcast, vlog, berita) — TIDAK
+        disaring filter lagu. Video TIDAK masuk antrean/rekomendasi
+        musik dan TIDAK memicu autoplay musik; habis satu video lanjut
+        ke video berikutnya di antrean video, atau berhenti.
+        Di PM bisa kata polos ("video <kata kunci>"); di channel
+        wajib "/video <kata kunci>". Konfirmasi ke PM pengirim."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        parts = ttstr(textmessage.szMessage).strip().split(" ", 1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if arg == "":
+            # Tanpa argumen: tampilkan antrean video + cara pakai.
+            results = self.player.video_results or []
+            if results:
+                lines = ["Antrean video:"]
+                for i, item in enumerate(results, 1):
+                    mark = "▶ " if (i - 1 == self.player.video_index
+                                   and getattr(self.player, "is_playing", False)
+                                   and getattr(self.player, "_current_is_video", False)) else ""
+                    lines.append(f"{i}. {mark}{item.get('title', '')}")
+                lines.append("Cara pakai: /video <kata kunci/tautan> buat cari dan putar video, /n video berikutnya, /b video sebelumnya, /s berhenti.")
+                for i in range(0, len(lines), 4):
+                    self.privateMessage(textmessage.nFromUserID, "\n".join(lines[i:i + 4]))
+            else:
+                self.privateMessage(textmessage.nFromUserID, "Belum ada video. Cara pakai: /video <kata kunci atau tautan YouTube> buat cari dan putar video.")
+            return
+        if self.player.is_playing is True:
+            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
+            return
+        self._last_music_requester_id = textmessage.nFromUserID
+        if arg.startswith("http"):
+            # Tautan langsung: antrean video cuma tautan itu.
+            self.player.video_results = [{"title": arg, "link": arg, "channel": ""}]
+            self.player.video_index = 0
+            self._play_video_index(0)
+            return
+        self.privateMessage(textmessage.nFromUserID, "Mencari video...")
+        self.player.search_videos(
+            arg,
+            callback=lambda results: self._on_video_results(
+                textmessage, arg, results))
+
+    def _on_video_results(self, textmessage: TextMessage, query, results):
+        """Callback hasil pencarian video (/video): antrean video jadi
+        hasil pencarian, putar yang pertama. TIDAK menyentuh antrean
+        musik (search_results) dan TIDAK memicu rekomendasi/prefetch
+        musik."""
+        if results:
+            self.player.video_results = results
+            self.player.video_index = 0
+            self.enableVoiceTransmission(True)
+            self._play_video_index(0)
+        else:
+            self.privateMessage(textmessage.nFromUserID, f"Tidak ada video untuk '{query}'.")
 
     def handle_youtube_search(self, textmessage: TextMessage):
         user=self.getUser(textmessage.nFromUserID)
@@ -2312,6 +2442,21 @@ class TTUtilities(TeamTalk):
             # 2 Des 2026): /n yang ditekan cepat antre satu-satu,
             # tidak berebut baca indeks + stop() + play_stream().
             with self._track_lock:
+                # MODE VIDEO: kalau sedang memutar video, /n maju di
+                # antrean video (tanpa balik ke awal — video tidak
+                # diulang); kalau antrean video habis, berhenti + PM.
+                if getattr(self.player, "_current_is_video", False) and self.player.video_results:
+                    if self._play_next_video():
+                        return
+                    self.player.stop()
+                    self.player.current_link = None
+                    self.player.video_results = []
+                    self.player.video_index = 0
+                    self.player._current_is_video = False
+                    self.player._current_kind = "music"
+                    self._stop_playback_cleanup()
+                    self.privateMessage(textmessage.nFromUserID, "Daftar videonya sudah habis, videonya berhenti dulu ya 🎬")
+                    return
                 self.player.set_search_user(ttstr(textmessage.szFromUsername))
                 if self.player.search_results:
                     total = len(self.player.search_results)
@@ -2359,6 +2504,14 @@ class TTUtilities(TeamTalk):
             # B memakai daftar milik yang memerintah (per pengguna).
             # Dikunci _track_lock seperti N (fix /n berulang, 2 Des 2026).
             with self._track_lock:
+                # MODE VIDEO: kalau sedang memutar video, /b mundur di
+                # antrean video.
+                if getattr(self.player, "_current_is_video", False) and self.player.video_results:
+                    if self.player.video_index > 0:
+                        self._play_video_index(self.player.video_index - 1)
+                    else:
+                        self.privateMessage(textmessage.nFromUserID, "Kamu sudah ada di awal daftar video.")
+                    return
                 self.player.set_search_user(ttstr(textmessage.szFromUsername))
                 if self.player.search_results:
                     if self.player.current_search_index > 0:
@@ -2394,6 +2547,14 @@ class TTUtilities(TeamTalk):
         if self.player.is_playing==True:
             self.player.stop()
             self.player.current_link=None
+            # MODE VIDEO: kalau yang dihentikan itu video, /s juga
+            # mengosongkan antrean video + matikan mode video (sama
+            # seperti antrean musik di atas).
+            if getattr(self.player, "_current_is_video", False):
+                self.player.video_results = []
+                self.player.video_index = 0
+                self.player._current_is_video = False
+                self.player._current_kind = "music"
             # Stop: kosongkan antrean aktif + hapus daftar milik yang
             # memerintah (per pengguna); daftar pengguna lain tetap
             # tersimpan buat nanti.
@@ -3104,6 +3265,17 @@ class TTUtilities(TeamTalk):
                 user_id = getattr(self, "_last_music_requester_id", None)
                 if user_id:
                     self.privateMessage(user_id, "Radionya putus, coba stasiun lain atau /radio lagi ya 📻")
+            return
+
+        # Mode video berakhir sendiri: lanjut ke video berikutnya di
+        # antrean video (tanpa PM tiap video — yang didengar user
+        # adalah suara videonya sendiri); kalau antrean video habis,
+        # berhenti bersih. Video TIDAK memicu autoplay musik dan
+        # TIDAK mengulang ke awal.
+        if getattr(self.player, "_current_is_video", False):
+            if self._play_next_video(announce=False):
+                return
+            self._stop_playback_cleanup()
             return
 
         # Mode ulang satu: putar lagi lagu yang sedang diputar (paling

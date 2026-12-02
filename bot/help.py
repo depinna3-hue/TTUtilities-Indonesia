@@ -43,6 +43,7 @@ class HelpCommands():
             "/eq": "EQ: /eq <preset> — preset: flat (bawaan), bass, vokal, treble, dance. Tanpa argumen menampilkan preset sekarang. Cara pakai: /eq [preset]",
             "/cepat": "Kecepatan putar: /cepat <0.5-2.0> (1.0 = normal). Kecepatan mengubah nada. Tanpa argumen menampilkan kecepatan sekarang. Cara pakai: /cepat [kecepatan]",
             "/radio": "Radio: /radio (daftar stasiun), /radio <nomor/nama> (putar stasiun: I-Radio, Prambors, RRI Pro 2, Dangdut2, Koplo, Soneta, Tembang Kenangan, Hard Rock FM), /radio <url stream> (putar stream langsung), /radio stop (berhenti). Cara pakai: /radio [nomor/nama/url]",
+            "/video": "Video YouTube biasa (mode terpisah dari musik): /video (lihat antrean video), /video <kata kunci> (cari video YouTube biasa — boleh ceramah, podcast, vlog, berita — lalu putar yang pertama), /video <tautan YouTube> (putar tautan itu sebagai video). /n video berikutnya, /b video sebelumnya, /s berhenti. Video tidak masuk antrean/rekomendasi musik. Cara pakai: /video [kata kunci/tautan]",
             "/lupakan": "Melupakan riwayat autoplay: lagu-lagu yang sudah diputar boleh diputar lagi oleh autoplay. Cara pakai: /lupakan (atau kirim 'lupakan' lewat PM).",
             "/umumkan": "Menyalakan atau mematikan pengumuman musik di channel. Bawaan mati: musik tetap bunyi, tapi tanpa tulisan 'meminta memutar' di channel.",
             "/save": "Khusus admin: Menyimpan konfigurasi kalau kamu sudah mengganti nama bot dan mau menyimpannya.",

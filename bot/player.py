@@ -1002,6 +1002,32 @@ def _rank_search_results(query, results):
 # cari artis seed + cari artis tetangga + cari judul mirip; skor = bobot
 # sumber - penalti posisi + penalti/bonus aturan; ambang GOOD = 25.
 # Gerbang mutu = Parekoy: jalur YouTube Musik hanya terima trek resmi
+# MODE HIBURAN TERPISAH (2 Des 2026, perintah Emon "perbaiki dulu aja,
+# jadi ada macam-macam hiburan, jadi biar gak campur-campur" + "Sediakan
+# juga ya layanan video YouTube" — cara MediaStreamer: layanan dipisah,
+# bukan dicampur; tiru METODE, bukan kode):
+#   - MODE MUSIK (/p, /n, /b, /ap, /u, /favorit): pencarian + autoplay
+#     HANYA dari YouTube Musik (ytmusicapi + yt-dlp URL
+#     music.youtube.com + Mix RDAMVM). TIDAK pakai ytsearch biasa
+#     (Tier 3) dan TIDAK pakai Mix biasa (RD www.youtube.com) —
+#     keduanya campur video bukan-musik (podcast/berita/vlog).
+#     Gerbang Topic (longgar, d476fff) tetap jadi jaring pengaman
+#     kedua. Antrean: search_results (per pengguna).
+#   - MODE VIDEO (/video): cari + putar video YouTube biasa
+#     (ytsearch, tanpa filter lagu — video boleh apa saja: ceramah,
+#     podcast, vlog, berita). Antrean SENDIRI (video_results) —
+#     video TIDAK masuk antrean/rekomendasi musik dan musik TIDAK
+#     masuk antrean video. Berakhir: lanjut video berikutnya di
+#     antrean video, atau berhenti (tanpa autoplay musik).
+#   - MODE RADIO (/radio): stream stasiun langsung (is_radio=True),
+#     tanpa antrean — berakhir sendiri tanpa autoplay/ulang.
+#   - play_stream menandai jenis media di _current_kind
+#     ("music"/"radio"/"video"); cuma "music" yang menyentuh
+#     keadaan musik (seed picker, riwayat autoplay disk,
+#     recent_history). Podcast TIDAK dibangun sebagai layanan
+#     (Nadia tidak punya podcast) — video biasa sudah mencakupnya
+#     lewat mode video.
+# ---------------------------------------------------------------------------
 # (Topic/ATV atau video klip resmi/OMV; UGC ditolak), dan calon dari
 # Mix/pencarian dicek jenis videonya (channel '- Topic' atau kategori
 # 'Music') sebelum diterima.
@@ -1420,8 +1446,10 @@ class _ScoredPicker:
     """Pemilih lagu autoplay berskor (cara Alpha, ditulis ulang).
     fetcher(kind, target, count) -> list baris dict {id, title,
     duration, channel, artist, live, live_status, video_type,
-    from_ytm}. kind: 'mix' (URL Mix), 'search' (ytsearchN:...),
-    'radio' (videoId buat radio ytmusicapi)."""
+    from_ytm}. kind: 'mix' (URL Mix YTM RDAMVM), 'ytm' (cari lagu
+    YouTube Musik), 'radio' (videoId buat radio ytmusicapi). MODE
+    MUSIK: TIDAK ADA kind 'search' (ytsearch biasa, campur) —
+    semua sumber picker hanya YouTube Musik."""
 
     def __init__(self, fetcher, history, mode="mix"):
         self._fetch = fetcher
@@ -1806,11 +1834,14 @@ class _ScoredPicker:
         seed_title_clean = _song_key(seed_title)
         neighbors = self._neighbors(
             {vid: self._cand_artist(c) for vid, c in self._pool.items()})
+        # MODE MUSIK: semua langkah di sini HANYA dari YouTube Musik
+        # ('ytm' = cari lagu YTM, 'mix' = Mix RDAMVM music.youtube.com).
+        # TIDAK ADA lagi ytsearch biasa / Mix biasa (campur).
         if step in (0, 1):
             if not seed_artist:
                 return False
             q = seed_artist + (" songs" if step == 1 else "")
-            return self._fetch_step("search", f"ytsearch20:{q}", 20,
+            return self._fetch_step("ytm", q, 20,
                                     "artist search", 22, 0.3)
         if step in (2, 3, 4):
             idx = step - 2
@@ -1819,21 +1850,21 @@ class _ScoredPicker:
                 if pid and pid not in self._fetched_mixes:
                     self._fetched_mixes.add(pid)
                     return self._fetch_step(
-                        "mix", f"https://www.youtube.com/watch?v={pid}&list=RD{pid}",
+                        "mix", f"https://music.youtube.com/watch?v={pid}&list=RDAMVM{pid}",
                         25, "Mix", 16, 0.25)
             return False
         if step in (5, 6, 7):
             idx = step - 5
             if idx < len(neighbors):
                 return self._fetch_step(
-                    "search", f"ytsearch15:{neighbors[idx]}", 15,
+                    "ytm", neighbors[idx], 15,
                     "similar artist", 12, 0.3)
             return False
         if step == 8:
             if not seed_artist:
                 return False
             return self._fetch_step(
-                "search", f"ytsearch40:{seed_artist} songs", 40,
+                "ytm", seed_artist + " songs", 40,
                 "artist search", 20, 0.2)
         if step in (9, 10):
             idx = step - 9
@@ -1842,14 +1873,14 @@ class _ScoredPicker:
                 if bid not in self._fetched_mixes:
                     self._fetched_mixes.add(bid)
                     return self._fetch_step(
-                        "mix", f"https://www.youtube.com/watch?v={bid}&list=RD{bid}",
+                        "mix", f"https://music.youtube.com/watch?v={bid}&list=RDAMVM{bid}",
                         25, "Mix", 12, 0.25)
             return False
         if step == 11:
-            q = (seed_title_clean + " similar songs") if seed_title_clean else ""
+            q = seed_title_clean if seed_title_clean else ""
             if not q:
                 return False
-            return self._fetch_step("search", f"ytsearch30:{q}", 30,
+            return self._fetch_step("ytm", q, 30,
                                     "title search", 10, 0.2)
         if step in (12, 13):
             idx = step - 12
@@ -1858,7 +1889,7 @@ class _ScoredPicker:
                 if bid not in self._fetched_mixes:
                     self._fetched_mixes.add(bid)
                     return self._fetch_step(
-                        "mix", f"https://www.youtube.com/watch?v={bid}&list=RD{bid}",
+                        "mix", f"https://music.youtube.com/watch?v={bid}&list=RDAMVM{bid}",
                         25, "similar artist", 12, 0.25)
             return False
         return False
@@ -1878,20 +1909,24 @@ class _ScoredPicker:
             # Sumber 0: radio YouTube Musik (ytmusicapi) buat seed.
             if seed_id and _YT_ID_RE.match(seed_id):
                 self._fetch_step("radio", seed_id, 25, "radio", 20, 0.2)
-            # Sumber 1: Mix seed (50) atau cari judul seed (20).
+            # Sumber 1: Mix seed (50) atau cari judul seed di YTM (20).
+            # MODE MUSIK: sumbernya cuma YouTube Musik — Mix RDAMVM di
+            # music.youtube.com + cari lagu YTM; TIDAK pakai ytsearch
+            # biasa (campur: berita/podcast/vlog bisa masuk).
             if seed_id and _YT_ID_RE.match(seed_id):
                 self._fetch_step(
                     "mix", f"https://music.youtube.com/watch?v={seed_id}&list=RDAMVM{seed_id}",
                     50, "seed Mix", 30, 0.3)
                 self._fetched_mixes.add(seed_id)
             elif seed_title and _song_key(seed_title):
-                self._fetch_step("search", f"ytsearch20:{_song_key(seed_title)}",
+                self._fetch_step("ytm", _song_key(seed_title),
                                  20, "title search", 18, 0.4)
-            # Sumber 2: Mix lagu terakhir (25).
+            # Sumber 2: Mix lagu terakhir (25) — YTM RDAMVM, bukan
+            # Mix biasa (campur).
             last_id = (last or {}).get("id", "")
             if last_id and last_id != seed_id and _YT_ID_RE.match(last_id):
                 self._fetch_step(
-                    "mix", f"https://www.youtube.com/watch?v={last_id}&list=RD{last_id}",
+                    "mix", f"https://music.youtube.com/watch?v={last_id}&list=RDAMVM{last_id}",
                     25, "Mix", 16, 0.25)
                 self._fetched_mixes.add(last_id)
             best = self._best(last, relax=0)
@@ -2117,6 +2152,20 @@ class Player(mpv.MPV):
         # (/radio) — radio macet itu berhenti, bukan next.
         self.watchdog_callback = None
         self._current_is_radio = False
+        # MODE HIBURAN TERPISAH (2 Des 2026, perintah Emon "biar gak
+        # campur-campur" + "Sediakan juga ya layanan video YouTube"):
+        # tiga mode punya antrean + keadaan sendiri-sendiri:
+        #   - "music": antrean search_results (YouTube Music saja).
+        #   - "radio": stream stasiun /radio (is_radio=True), tanpa
+        #     antrean — berakhir sendiri tanpa autoplay.
+        #   - "video": antrean video_results di bawah (YouTube biasa,
+        #     /video) — video TIDAK masuk antrean musik dan musik
+        #     TIDAK masuk antrean video.
+        # _current_kind = jenis media yang sedang diputar sekarang.
+        self._current_kind = "music"
+        self._current_is_video = False
+        self.video_results = []  # Antrean video: [{title, link, channel}]
+        self.video_index = 0     # Indeks video yang sedang diputar.
         self._watchdog_last_pos = None
         self._watchdog_last_pos_time = None
         self._watchdog_fired = False
@@ -2212,8 +2261,10 @@ class Player(mpv.MPV):
             **_YDL_COOKIES,
         })
         # Lightweight client used only for searching (flat extraction: no
-        # per-video info fetch). youtube-search-python is unmaintained and
-        # broken, so search goes through yt-dlp's ytsearch instead.
+        # per-video info fetch). Dipakai Tier 2 pencarian musik (URL
+        # music.youtube.com), pencarian video biasa (ytsearch, mode
+        # video), dan pencarian SoundCloud (scsearch) — BUKAN lagi
+        # buat pencarian lagu utama (itu ytmusicapi, Tier 1).
         self.search_ydl = yt_dlp.YoutubeDL({
             'quiet': True,
             'noplaylist': True,
@@ -2661,7 +2712,9 @@ class Player(mpv.MPV):
         return entries
 
     def search_youtube(self, query, callback=None):
-        """Searches YouTube in a separate thread (via yt-dlp ytsearch)."""
+        """Cari lagu di YouTube MUSIC di thread latar (MODE MUSIK:
+        HANYA YouTube Musik — Tier 1 ytmusicapi + Tier 2 yt-dlp URL
+        music.youtube.com; TIDAK pakai ytsearch biasa)."""
         def search_thread():
             results = []
             # Judul dedup (tanpa nama channel) yang sudah masuk results,
@@ -2689,12 +2742,15 @@ class Player(mpv.MPV):
                 # (mis. cari "bertahan sakit berkulit" malah dapat video
                 # dokter "Penyakit Autoimun" / "Herpes", atau cari "benci"
                 # dapat video motivasi "Move On" yang ikut diputar dan
-                # bikin Emon bingung).
+                # bikin Emon bingung). MODE MUSIK: ytsearch biasa TIDAK
+                # dipakai sama sekali (lihat Tier 3 di bawah yang
+                # dihapus) — pencarian cuma YTM.
                 # CARA: buka URL pencarian music.youtube.com langsung —
                 # awalan ytmsearch TIDAK ADA di yt-dlp (tidak ada
                 # extractor YoutubeMusicSearchIE; yang ada cuma
                 # YoutubeMusicSearchURLIE untuk URL music.youtube.com).
-                # Kalau YouTube Music kosong/gagal, jatuh ke ytsearch biasa.
+                # Kalau Tier 1 (ytmusicapi) kosong/gagal, jatuh ke
+                # Tier 2 (yt-dlp URL YTM) di bawah — BUKAN ytsearch.
                 def _tambah_hasil(entries):
                     # Masukkan entri pencarian ke results (lewati channel
                     # & playlist, buang duplikat lagu yang sama).
@@ -2702,7 +2758,7 @@ class Player(mpv.MPV):
                         if not entry:
                             continue
                         # Lewati channel & playlist: hanya video yang bisa diputar.
-                        # ytsearch kadang mengembalikan channel sebagai hasil pertama
+                        # Pencarian kadang mengembalikan channel sebagai hasil pertama
                         # (mis. "putri gisella" -> channel PUTRIGISELLA); kalau
                         # channel yang diputar, bot malah mengekstrak 42 video
                         # satu-satu (7 menit) dan tetap tidak bunyi.
@@ -2825,29 +2881,24 @@ class Player(mpv.MPV):
                         ytm_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
                         info = self.search_ydl.extract_info(ytm_url, download=False)
                     except Exception as ytm_err:
-                        print(f"[search] YouTube Music gagal ({ytm_err}); fallback ke ytsearch")
+                        print(f"[search] YouTube Music gagal ({ytm_err}); fallback ke yt-dlp YTM")
                         info = None
                     if info and info.get("entries"):
                         _tambah_hasil(info.get("entries"))
                         if not warmed and results:
                             warmed = self.warm_stream_info(results[0]["link"])
-                # YouTube Music cuma mengembalikan sedikit hasil (kadang
-                # cuma 6) — lagu aslinya bisa tidak masuk daftar (mis.
-                # cari "luruh cintaku sonia" cuma dapat 6, yang pertama
-                # malah cover Amanda Atilla, bukan lagu aslinya).
-                # Kalau hasilnya kurang dari 5, lengkapi dengan ytsearch
-                # biasa (20 hasil) supaya lagu aslinya punya peluang
-                # muncul; hasil YouTube Music tetap di depan, hasil
-                # ytsearch cuma tambahan di belakang.
-                if len(results) < 5:
-                    try:
-                        info2 = self.search_ydl.extract_info(f"ytsearch20:{query}", download=False)
-                        if info2 and info2.get("entries"):
-                            _tambah_hasil(info2.get("entries"))
-                            if not warmed and results:
-                                warmed = self.warm_stream_info(results[0]["link"])
-                    except Exception as yt_err:
-                        print(f"[search] ytsearch tambahan gagal ({yt_err})")
+                # MODE MUSIK (2 Des 2026, perintah Emon "biar gak
+                # campur-campur" — cara MediaStreamer: sumber khusus
+                # musik): TIDAK ADA lagi Tier 3 ytsearch biasa di
+                # sini. Dulu kalau hasil YTM kurang dari 5, daftar
+                # dilengkapi ytsearch20 — tapi ytsearch biasa itu
+                # campur (video berita/podcast/vlog bisa masuk daftar
+                # dan ikut diputar). Sekarang pencarian HANYA Tier 1
+                # (ytmusicapi songs) + Tier 2 (yt-dlp URL
+                # music.youtube.com) — keduanya khusus musik, jadi
+                # video bukan-musik tidak bisa masuk secara struktur.
+                # Kalau hasilnya sedikit, yang diputar tetap lagu
+                # terbaik hasil ranking, bukan video campur.
             except Exception as e:
                 print(f"Error searching YouTube: {e}")
             # Kalau SEMUA hasil ditolak filter lagu, pakai hasil yang
@@ -2884,6 +2935,51 @@ class Player(mpv.MPV):
                 callback(results)
 
         threading.Thread(target=search_thread).start()  # Run search in a new thread
+
+    def search_videos(self, query, callback=None):
+        """Cari VIDEO YouTube biasa (mode video, /video) di thread
+        latar via yt-dlp ytsearch. BEDA dengan search_youtube:
+        TIDAK ada filter lagu (_looks_like_song) dan TIDAK ada
+        dedup judul lagu — video boleh apa saja (ceramah, podcast,
+        vlog, berita, obrolan), dan dua video beda boleh punya judul
+        yang sama; dedup cuma berdasarkan video_id yang sama persis.
+        Hasilnya entri {"title","link","channel"} seperti
+        search_youtube, lalu callback(results). Antrean video
+        (video_results) TERPISAH dari antrean musik (search_results)
+        — video tidak pernah masuk rekomendasi/antrean musik."""
+        def search_thread():
+            results = []
+            seen_ids = set()
+            try:
+                info = self.search_ydl.extract_info(
+                    f"ytsearch20:{query}", download=False)
+                for entry in (info or {}).get("entries") or []:
+                    if not entry:
+                        continue
+                    if entry.get("_type") in ("channel", "playlist"):
+                        continue
+                    video_id = entry.get("id", "")
+                    if not video_id or video_id in seen_ids:
+                        continue
+                    link = (entry.get("webpage_url") or entry.get("url") or
+                            (f"https://www.youtube.com/watch?v={video_id}"))
+                    if not link or "watch?v=" not in link:
+                        continue
+                    title = (entry.get("title") or "").strip()
+                    if not title:
+                        continue
+                    seen_ids.add(video_id)
+                    results.append({
+                        "title": title, "link": link,
+                        "channel": (entry.get("channel")
+                                    or entry.get("uploader") or ""),
+                    })
+            except Exception as e:
+                print(f"[video] pencarian gagal ({e})")
+            if callback:
+                callback(results)
+
+        threading.Thread(target=search_thread, daemon=True).start()
 
     def search_soundcloud(self, query, callback=None, limit=10):
         """Cari di SoundCloud (scsearch) di thread latar. Hasilnya entri
@@ -2931,14 +3027,16 @@ class Player(mpv.MPV):
         Jalan di thread latar; hasilnya dikirim ke callback sebagai
         list 1 lagu {"title": ..., "link": ...} (atau list kosong kalau
         gagal). Cara kerja: picker berskor (seed = lagu terakhir yang
-        dipilih user; kandidat dari radio YTM + Mix seed + Mix lagu
-        terakhir + cari artis/tetangga/judul; skor >= 25 menang) lalu
-        gerbang Topic (calon dari jalur YouTube Musik harus trek resmi;
-        calon Mix/pencarian dicek jenis videonya). Kalau picker tidak
-        menemukan apa pun, tangga fallback: Mix RDAMVM -> Mix RD ->
-        cari judul seed. Kalau gagal 3x berturut-turut, autoplay diam
-        sampai ada permintaan baru (cara Parekoy: 'failed 3 times in a
-        row; waiting for the next request')."""
+        dipilih user; kandidat dari radio YTM + Mix seed RDAMVM + cari
+        artis/tetangga/judul di YTM; skor >= 25 menang) lalu gerbang
+        Topic (calon dari jalur YouTube Musik harus trek resmi;
+        calon Mix/pencarian dicek jenis videonya). MODE MUSIK: semua
+        sumber kandidat hanya YouTube Musik — TIDAK pakai ytsearch /
+        Mix biasa (campur). Kalau picker tidak menemukan apa pun,
+        tangga fallback: Mix RDAMVM -> cari judul seed di YTM. Kalau
+        gagal 3x berturut-turut, autoplay diam sampai ada permintaan
+        baru (cara Parekoy: 'failed 3 times in a row; waiting for the
+        next request')."""
         def fetch_thread():
             results = []
             try:
@@ -3027,8 +3125,9 @@ class Player(mpv.MPV):
 
     def _fallback_pick(self, last):
         """Tangga fallback kalau picker berskor tidak menemukan apa
-        pun: Mix YouTube Musik, lalu Mix biasa, lalu cari judul seed.
-        Kembalikan dict {title, link, score, why} atau None."""
+        pun: Mix YouTube Musik (RDAMVM), lalu cari judul seed di YTM.
+        MODE MUSIK: TIDAK pakai Mix biasa (RD) / ytsearch biasa
+        (campur). Kembalikan dict {title, link, score, why} atau None."""
         current_title = (last or {}).get("title", "")
         seed = self._picker.seed or {}
         seed_id = seed.get("id", "") or (last or {}).get("id", "")
@@ -3037,23 +3136,22 @@ class Player(mpv.MPV):
             return None
         candidates = []
         if seed_id and _YT_ID_RE.match(seed_id):
-            for mix_url in (
-                    f"https://music.youtube.com/watch?v={seed_id}&list=RDAMVM{seed_id}",
-                    f"https://www.youtube.com/watch?v={seed_id}&list=RD{seed_id}"):
-                try:
-                    info = self.recommend_ydl.extract_info(mix_url, download=False)
-                    for e in (info or {}).get("entries") or []:
-                        if e and e.get("id"):
-                            candidates.append(e)
-                    if candidates:
-                        break
-                except Exception as e:
-                    print(f"[autoplay] fallback Mix gagal ({e})")
-        if not candidates and seed_title:
+            # Cuma Mix YTM (RDAMVM) — Mix biasa (RD) campur video
+            # bukan-musik, jadi tidak dipakai lagi.
             try:
-                info = self.search_ydl.extract_info(
-                    f"ytsearch15:{_song_key(seed_title)}", download=False)
-                candidates = (info or {}).get("entries") or []
+                info = self.recommend_ydl.extract_info(
+                    f"https://music.youtube.com/watch?v={seed_id}&list=RDAMVM{seed_id}",
+                    download=False)
+                for e in (info or {}).get("entries") or []:
+                    if e and e.get("id"):
+                        candidates.append(e)
+            except Exception as e:
+                print(f"[autoplay] fallback Mix gagal ({e})")
+        if not candidates and seed_title:
+            # Cari judul seed di YouTube Musik (bukan ytsearch biasa).
+            try:
+                candidates = self._ytm_search_rows(
+                    _song_key(seed_title), 15)
             except Exception as e:
                 print(f"[autoplay] fallback cari judul gagal ({e})")
         for e in candidates:
@@ -3155,17 +3253,21 @@ class Player(mpv.MPV):
         return False
 
     def _picker_fetch(self, kind, target, count):
-        """Fetcher buat picker: 'mix' (URL Mix yt-dlp flat), 'search'
-        (ytsearchN:...), 'radio' (radio ytmusicapi). Kembalikan list
-        baris dict {id, title, duration, channel, artist, live,
-        live_status, video_type, from_ytm}."""
+        """Fetcher buat picker: 'mix' (URL Mix YTM RDAMVM, yt-dlp
+        flat), 'ytm' (cari lagu YouTube Musik via ytmusicapi),
+        'radio' (radio ytmusicapi). MODE MUSIK (2 Des 2026): TIDAK
+        ADA lagi kind 'search' (ytsearchN biasa) — sumber picker
+        HANYA YouTube Musik, supaya podcast/berita/vlog tidak bisa
+        masuk pool kandidat. Kembalikan list baris dict {id, title,
+        duration, channel, artist, live, live_status, video_type,
+        from_ytm}."""
         if kind == "radio":
             return self._radio_rows(target, count)
+        if kind == "ytm":
+            return self._ytm_search_rows(target, count)
         try:
             if kind == "mix":
                 info = self.recommend_ydl.extract_info(target, download=False)
-            elif kind == "search":
-                info = self.search_ydl.extract_info(target, download=False)
             else:
                 return []
         except Exception as e:
@@ -3248,6 +3350,58 @@ class Player(mpv.MPV):
                 "live": False,
                 "live_status": None,
                 "video_type": track.get("videoType"),
+                "from_ytm": True,
+            })
+        return rows
+
+    def _ytm_search_rows(self, query, count):
+        """Cari lagu di YouTube Musik via ytmusicapi (filter 'songs')
+        sebagai baris kandidat picker. MODE MUSIK (cara MediaStreamer):
+        sumber khusus musik — hasil YTM bertipe lagu; episode podcast
+        (videoType MUSIC_VIDEO_TYPE_PODCAST_EPISODE) dibuang di sini
+        (gerbang TIPE), jadi podcast tidak pernah masuk pool picker.
+        Barisnya sama seperti _radio_rows (from_ytm=True). List kosong
+        kalau ytmusicapi tidak terpasang / gagal."""
+        try:
+            from ytmusicapi import YTMusic
+        except ImportError:
+            print("[autoplay] ytmusicapi tidak terpasang; cari YTM dilewati")
+            return []
+        try:
+            ytm = YTMusic()
+            songs = ytm.search(query, filter="songs", limit=count)
+        except Exception as e:
+            print(f"[autoplay] cari YTM gagal ({e})")
+            return []
+        rows = []
+        seen = set()
+        for s in (songs or []):
+            if not isinstance(s, dict):
+                continue
+            vid = s.get("videoId") or ""
+            if not vid or vid in seen:
+                continue
+            # Gerbang TIPE (cara MediaStreamer): episode podcast tidak
+            # pernah masuk jalur lagu.
+            if (s.get("videoType") or "") == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE":
+                continue
+            seen.add(vid)
+            title = (s.get("title") or "").strip()
+            if not title:
+                continue
+            artists = s.get("artists") or []
+            artist_names = [(a or {}).get("name", "") for a in artists
+                            if isinstance(a, dict)]
+            artist_names = [n for n in artist_names if n]
+            rows.append({
+                "id": vid,
+                "title": title,
+                "duration": s.get("duration_seconds"),
+                "channel": artist_names[0] if artist_names else "",
+                "artist": artist_names[0] if artist_names else "",
+                "live": False,
+                "live_status": None,
+                "video_type": s.get("videoType"),
                 "from_ytm": True,
             })
         return rows
@@ -3516,7 +3670,7 @@ class Player(mpv.MPV):
         except Exception:
             pass
 
-    def play_stream(self, link, by_user=False, is_radio=False):
+    def play_stream(self, link, by_user=False, is_radio=False, is_video=False):
         """Plays the audio stream using yt_dlp. by_user=True kalau lagu
         ini dipilih langsung oleh pengguna (/p, /u, N, B, riwayat) —
         lagu itu jadi seed autoplay yang baru; kalau False (lagu dari
@@ -3524,7 +3678,10 @@ class Player(mpv.MPV):
         seed' supaya picker tidak mengulang artis yang baru diputar.
         is_radio=True kalau yang diputar itu radio (/radio): stream
         langsung tak berujung — tanpa fallback unduh dan tanpa lanjut
-        autoplay/ulang saat berakhir."""
+        autoplay/ulang saat berakhir. is_video=True kalau yang
+        diputar itu video YouTube biasa (/video): suaranya diputar,
+        tapi video TIDAK masuk riwayat/seed/rekomendasi musik
+        (mode terpisah). _current_kind = "music"/"radio"/"video"."""
         try:
             print(f"[player] play_stream mulai: {link}")
             # Catat lagu yang mulai diputar (link-nya): _on_idle_active
@@ -3538,7 +3695,14 @@ class Player(mpv.MPV):
             self._status_notified = set()
             # Radio (/radio) atau stream audio langsung: tandai supaya
             # fallback unduh + on_playback_end tidak salah jalan.
+            # MODE TERPISAH: _current_kind menandai jenis media yang
+            # sedang diputar ("music"/"radio"/"video") — cuma "music"
+            # yang menyentuh keadaan musik (seed picker, riwayat
+            # autoplay, recent_history) di bawah.
             self._current_is_radio = bool(is_radio)
+            self._current_is_video = bool(is_video)
+            self._current_kind = ("radio" if is_radio else
+                                  ("video" if is_video else "music"))
             # Jalur cepat (fix 4): file lokal hasil prefetch sudah siap —
             # putar langsung tanpa ekstrak (~5-9 detik) dan tanpa
             # buffering jaringan (~2-5 detik). Lagu /p pertama (belum
@@ -3628,31 +3792,38 @@ class Player(mpv.MPV):
                     print(f"[player] stream play gagal ({stream_err}); fallback: unduh dulu")
                     self._play_downloaded(link, info)
             self.current_link = link
-            # Catat lagu yang mulai diputar ke riwayat autoplay + picker:
-            # selalu masuk riwayat disk (anti-ulang); kalau dipilih user,
-            # jadi seed baru (pool picker dikosongkan) dan penghitung
-            # gagal autoplay di-reset.
-            try:
-                _vid = ""
-                if "watch?v=" in link:
-                    _vid = link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
-                _track = {
-                    "id": _vid or (info.get("id") or ""),
-                    "title": self._media_title or (info.get("title") or ""),
-                    "channel": (info.get("uploader") or info.get("channel") or ""),
-                    "artist": info.get("artist") or "",
-                }
-                if _track["id"] or _track["title"]:
-                    self._picker.on_played(_track, by_user=by_user)
-                    self._current_track = dict(_track)
-                    if by_user:
-                        self._autoplay_fails = 0
-            except (AttributeError, TypeError, IndexError):
-                pass
+            # MODE TERPISAH: cuma mode "music" yang mencatat ke riwayat
+            # autoplay + picker (seed) + recent_history. Radio dan
+            # video TIDAK menyentuh keadaan musik — stasiun radio /
+            # video tidak boleh jadi seed picker, tidak masuk riwayat
+            # disk 500 lagu, dan tidak masuk recent_history (supaya
+            # tidak mencemari rekomendasi/anti-ulang lagu).
+            if self._current_kind == "music":
+                # Catat lagu yang mulai diputar ke riwayat autoplay + picker:
+                # selalu masuk riwayat disk (anti-ulang); kalau dipilih user,
+                # jadi seed baru (pool picker dikosongkan) dan penghitung
+                # gagal autoplay di-reset.
+                try:
+                    _vid = ""
+                    if "watch?v=" in link:
+                        _vid = link.split("watch?v=", 1)[1].split("&")[0].split("#")[0]
+                    _track = {
+                        "id": _vid or (info.get("id") or ""),
+                        "title": self._media_title or (info.get("title") or ""),
+                        "channel": (info.get("uploader") or info.get("channel") or ""),
+                        "artist": info.get("artist") or "",
+                    }
+                    if _track["id"] or _track["title"]:
+                        self._picker.on_played(_track, by_user=by_user)
+                        self._current_track = dict(_track)
+                        if by_user:
+                            self._autoplay_fails = 0
+                except (AttributeError, TypeError, IndexError):
+                    pass
+                self.add_to_recent_history(self._media_title, link)
             print(f"[player] observe idle-active mulai")
             self.observe_property('idle-active', self._on_idle_active)
             print(f"[player] observe idle-active selesai")
-            self.add_to_recent_history(self._media_title, link)
             print(f"[player] play_stream selesai: {self._media_title}")
 
         except Exception as e:
