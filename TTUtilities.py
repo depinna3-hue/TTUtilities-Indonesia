@@ -1676,13 +1676,15 @@ class TTUtilities(TeamTalk):
         except ValueError:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
 
-    def _play_url(self, textmessage: TextMessage, url, refuse_if_playing=False):
+    def _play_url(self, textmessage: TextMessage, url):
         """Putar dari tautan (dipakai /p dan /u): playlist YouTube ->
         _play_playlist; Spotify -> oEmbed lalu cari di YouTube;
         SoundCloud / TikTok / YouTube / stream langsung -> putar
-        langsung lewat yt-dlp. refuse_if_playing=True buat /p (menolak
-        kalau sedang memutar, seperti /p biasa); /u tetap menimpa lagu
-        yang sedang diputar (perilaku lama)."""
+        langsung lewat yt-dlp. INTERUPSI (2 Des 2026, perintah Emon):
+        /p dan /u langsung gantiin lagu yang sedang jalan — JANGAN
+        nolak. Yang berhentiin dikerjakan _interrupt_current tepat
+        sebelum tautannya diputar (playlist: di thread-nya sesudah
+        daftar siap; Spotify: di _on_search_results)."""
         user = self.getUser(textmessage.nFromUserID)
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
@@ -1690,9 +1692,6 @@ class TTUtilities(TeamTalk):
         url = (url or "").strip()
         if not url:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /u <tautan>")
-            return
-        if refuse_if_playing and self.player.is_playing is True:
-            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
             return
         self._last_music_requester_id = textmessage.nFromUserID
         # Tautan playlist: putar playlist utuh (semua lagunya masuk antrean).
@@ -1707,6 +1706,7 @@ class TTUtilities(TeamTalk):
             return
         # SoundCloud / TikTok / YouTube / stream langsung: yt-dlp yang
         # mengekstrak (play_stream langsung ke tautannya).
+        self._interrupt_current("music")
         self.player.current_link = url
         self.enableVoiceTransmission(True)
         self.player.play_stream(url, by_user=True)
@@ -1766,6 +1766,11 @@ class TTUtilities(TeamTalk):
             self.player.current_search_index = 0
             self.player.save_search_user()
             first = entries[0]
+            # INTERUPSI (2 Des 2026, perintah Emon): kalau ada lagu/
+            # video/radio yang sedang jalan, hentikan dulu baru putar
+            # playlistnya. (Daftar sudah pasti ada di titik ini, jadi
+            # tidak ada lagu yang berhenti sia-sia.)
+            self._interrupt_current("music")
             self.player.current_link = first["link"]
             self.enableVoiceTransmission(True)
             self.player.play_stream(first["link"], by_user=True)
@@ -1782,7 +1787,9 @@ class TTUtilities(TeamTalk):
     def _play_favorite(self, textmessage: TextMessage, query):
         """Putar lagu favorit: '/p favorit' (tanpa nomor) menampilkan
         daftar favorit; '/p favorit <nomor>' memutar favorit nomor itu
-        (antrean jadi daftar favorit, mulai dari nomor itu)."""
+        (antrean jadi daftar favorit, mulai dari nomor itu). INTERUPSI
+        (2 Des 2026, perintah Emon): /p favorit langsung gantiin lagu
+        yang sedang jalan — JANGAN nolak."""
         parts = (query or "").strip().split()
         if len(parts) == 1:
             self.handle_favorites_list(textmessage)
@@ -1797,9 +1804,6 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
         self._last_music_requester_id = textmessage.nFromUserID
-        if self.player.is_playing is True:
-            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
-            return
         favs = self.player.favorites.list_all()
         if not favs:
             self.privateMessage(textmessage.nFromUserID, "Favorit kamu masih kosong, coba /suka dulu buat nandain lagu kesayanganmu.")
@@ -1814,6 +1818,9 @@ class TTUtilities(TeamTalk):
         self.player.current_search_index = num - 1
         self.player.save_search_user()
         chosen = entries[num - 1]
+        # INTERUPSI (2 Des 2026, perintah Emon): kalau ada lagu/video/
+        # radio yang sedang jalan, hentikan dulu baru putar favoritnya.
+        self._interrupt_current("music")
         self.player.current_link = chosen["link"]
         self.enableVoiceTransmission(True)
         self.player.play_stream(chosen["link"], by_user=True)
@@ -2254,6 +2261,34 @@ class TTUtilities(TeamTalk):
         except (AttributeError, TypeError):
             return False
 
+    def _interrupt_current(self, target_kind):
+        """Hentikan yang sedang jalan supaya perintah baru bisa langsung
+        gantiin (interupsi, 2 Des 2026 — perintah Emon: /video dan /p
+        harus bisa gantiin lagu yang lagi jalan, jangan nolak).
+        target_kind: "music" / "video" — mode yang mau dimulai.
+        Dipanggil TEPAT SEBELUM play_stream baru (sesudah pencarian
+        berhasil / tautan dipastikan bisa diputar), supaya kalau
+        pencarian gagal, lagu/video yang sedang jalan tidak ikut
+        berhenti sia-sia.
+        - Kalau yang jalan itu video dan targetnya musik: bersihkan
+          antrean video (seperti /s) supaya tidak nyangkut.
+        - Kalau ada yang sedang jalan (musik/video/radio): stop_for_replace()
+          (mekanisme /n — set flag _expect_idle_from_stop supaya idle
+          dari stop ini ditelan P1, tidak picu fallback palsu) +
+          current_link=None (tanda tidak ada lagu aktif; on_playback_end
+          tidak lanjut autoplay buat lagu yang diinterupsi).
+        play_stream sesudah ini yang menentukan mode akhirnya
+        (_current_kind lewat is_video/is_radio)."""
+        if getattr(self.player, "_current_is_video", False) \
+                and target_kind != "video":
+            self.player.video_results = []
+            self.player.video_index = 0
+            self.player._current_is_video = False
+            self.player._current_kind = "music"
+        if getattr(self.player, "is_playing", False):
+            self.player.stop_for_replace()
+            self.player.current_link = None
+
     def handle_video(self, textmessage: TextMessage):
         """Video YouTube biasa (/video): MODE VIDEO terpisah dari musik
         (2 Des 2026, perintah Emon "Sediakan juga ya layanan video
@@ -2290,9 +2325,10 @@ class TTUtilities(TeamTalk):
             else:
                 self.privateMessage(textmessage.nFromUserID, "Belum ada video. Cara pakai: /video <kata kunci atau tautan YouTube> buat cari dan putar video.")
             return
-        if self.player.is_playing is True:
-            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
-            return
+        # INTERUPSI (2 Des 2026, perintah Emon): /video langsung gantiin
+        # yang sedang jalan (musik/video/radio) — JANGAN nolak. Yang
+        # berhentiin dikerjakan _play_video_index (stop_for_replace,
+        # mekanisme /n) tepat sebelum videonya diputar.
         self._last_music_requester_id = textmessage.nFromUserID
         if arg.startswith("http"):
             # Tautan langsung: antrean video cuma tautan itu.
@@ -2339,9 +2375,10 @@ class TTUtilities(TeamTalk):
             self._play_favorite(textmessage, query)
             return
         # /p dengan tautan (YouTube/SoundCloud/TikTok/Spotify/radio):
-        # arahkan ke jalur tautan, bukan pencarian YouTube.
+        # arahkan ke jalur tautan, bukan pencarian YouTube. (INTERUPSI:
+        # /p tautan langsung gantiin yang sedang jalan, jangan nolak.)
         if query.startswith("http"):
-            self._play_url(textmessage, query, refuse_if_playing=True)
+            self._play_url(textmessage, query)
             return
         # /p sc:<kata>: cari di SoundCloud.
         if query.lower().startswith("sc:"):
@@ -2352,11 +2389,10 @@ class TTUtilities(TeamTalk):
     def _search_and_play(self, textmessage: TextMessage, query):
         """Cari di YouTube lalu putar hasil pertama (jalur /p biasa;
         dipakai juga buat tautan Spotify sesudah judulnya didapat
-        dari oEmbed)."""
-        if self.player.is_playing is True:
-            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
-            return
-
+        dari oEmbed). INTERUPSI (2 Des 2026, perintah Emon): /p
+        langsung gantiin lagu yang sedang jalan — JANGAN nolak.
+        Yang berhentiin dikerjakan _on_search_results
+        (_interrupt_current) tepat sebelum lagu barunya diputar."""
         try:
             self.privateMessage(textmessage.nFromUserID, "Mencari...")
             self._last_music_requester_id = textmessage.nFromUserID
@@ -2378,9 +2414,10 @@ class TTUtilities(TeamTalk):
         if not (query or "").strip():
             self.privateMessage(textmessage.nFromUserID, "Cara pakai: /p sc:<kata kunci> buat cari di SoundCloud.")
             return
-        if self.player.is_playing is True:
-            self.privateMessage(textmessage.nFromUserID, "Bot sedang memutar sesuatu. Tolong hentikan dulu sebelum memutar yang lain")
-            return
+        # INTERUPSI (2 Des 2026, perintah Emon): /p sc: langsung
+        # gantiin lagu yang sedang jalan — JANGAN nolak. Yang
+        # berhentiin dikerjakan _on_search_results (_interrupt_current)
+        # tepat sebelum lagu barunya diputar.
         self.privateMessage(textmessage.nFromUserID, "Mencari di SoundCloud...")
         self._last_music_requester_id = textmessage.nFromUserID
         self.player.set_search_user(ttstr(textmessage.szFromUsername))
@@ -2400,6 +2437,12 @@ class TTUtilities(TeamTalk):
             self.player.save_search_user()
             first_video_link = self.player.search_results[self.player.current_search_index]['link']
             first_video_title = self.player.search_results[self.player.current_search_index]['title']
+            # INTERUPSI (2 Des 2026, perintah Emon): kalau ada lagu/
+            # video/radio yang sedang jalan, hentikan dulu baru putar
+            # yang baru — JANGAN nolak. (Hasil pencarian sudah pasti
+            # ada di titik ini, jadi tidak ada lagu yang berhenti
+            # sia-sia.)
+            self._interrupt_current("music")
             self.player.current_link=first_video_link
             self.enableVoiceTransmission(True)
             print(f"[search] play_stream mulai: {first_video_title}")
