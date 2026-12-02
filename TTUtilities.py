@@ -83,14 +83,6 @@ _ANNOUNCE_REQUESTED = [
     "Oke deh {nama}, Nadia carikan lagu {judul} dulu, bentar ya, jangan kemana-mana...",
 ]
 
-# Variasi pengumuman autoplay (tanpa peminta, tanpa nama).
-_ANNOUNCE_AUTOPLAY = [
-    "Nadia putarkan lagu {judul} buat nemenin kalian...",
-    "Lanjut lagi ya, sekarang lagu {judul}, selamat mendengarkan...",
-    "Nadia putarkan lagu {judul} buat kalian semua, semoga suka ya...",
-]
-
-
 class EdgeTTSEngine:
     """Adapter Edge TTS (library edge-tts) dengan interface yang sama
     seperti MSSpeech lama, supaya _speak/_list_voices tidak perlu
@@ -1134,20 +1126,18 @@ class TTUtilities(TeamTalk):
         Dipanggil SEBELUM play_stream supaya pengumuman selesai
         sebelum musik bunyi (ekstraksi ~12 detik memberi jendela;
         speak jalan di thread sendiri jadi tidak menunda musik).
-        nama = nickname peminta (None = autoplay, tanpa nama).
-        Kalimat dipilih acak dari _ANNOUNCE_REQUESTED /
-        _ANNOUNCE_AUTOPLAY. Hanya umumkan kalau user_id ada di
+        Hanya untuk lagu yang diminta pakai /p (Emon 2 Des 2026:
+        pengumuman cuma sekali pas /p, JANGAN bunyi kalau lagu
+        ganti otomatis/autoplay atau pas tekan N/B).
+        nama = nickname peminta. Kalimat dipilih acak dari
+        _ANNOUNCE_REQUESTED. Hanya umumkan kalau user_id ada di
         channel bot (supaya tidak buang sintesis sia-sia); kalau
-        tidak ada, diam saja. Untuk autoplay user_id = ID bot
-        sendiri (selalu ada di channel-nya), jadi tanpa cek channel.
+        tidak ada, diam saja.
         """
-        if not judul:
+        if not judul or not nama:
             return
-        if nama:
-            teks = random.choice(_ANNOUNCE_REQUESTED).format(
-                nama=nama, judul=judul)
-        else:
-            teks = random.choice(_ANNOUNCE_AUTOPLAY).format(judul=judul)
+        teks = random.choice(_ANNOUNCE_REQUESTED).format(
+            nama=nama, judul=judul)
         try:
             if user_id != self.getMyUserID():
                 user = self.getUser(user_id)
@@ -2264,7 +2254,6 @@ class TTUtilities(TeamTalk):
                     self.player.current_link=next_video_link
                     self.player.stop()
                     self.enableVoiceTransmission(True)
-                    self._umumkan_lagu(ttstr(user.szNickname), next_video_title, textmessage.nFromUserID)
                     self.player.play_stream(next_video_link, by_user=True)
                     self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_video_title} \U0001f3b5"))
@@ -2297,7 +2286,6 @@ class TTUtilities(TeamTalk):
                     self.player.current_link=previous_video_link
                     self.player.stop()
                     self.enableVoiceTransmission(True)
-                    self._umumkan_lagu(ttstr(user.szNickname), previous_video_title, textmessage.nFromUserID)
                     self.player.play_stream(previous_video_link, by_user=True)
                     self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
                     self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {previous_video_title} \U0001f3b5"))
@@ -2545,7 +2533,6 @@ class TTUtilities(TeamTalk):
         self.player.current_link = next_link
         self.player.stop()
         self.enableVoiceTransmission(True)
-        self._umumkan_lagu(None, next_title, self.getMyUserID())
         self.player.play_stream(next_link)
         if self.music_announce:
             self.send_message(f"Autoplay memutar: {next_title} 🎵")
