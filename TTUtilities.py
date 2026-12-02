@@ -61,6 +61,14 @@ _PREFETCH_START_DELAY_SECS = 10
 # Nadia Security dulu — katanya lebih keras dari suara lama.
 _DEFAULT_TTS_VOICE = "id-ID-GadisNeural"
 
+# Rantai audio TTS (2 Des 2026 — Emon: suara /say KECIL dibanding
+# musik). Musik diproses loudnorm + gain +10 dB + limiter di rantai
+# af mpv, sedangkan TTS mentah dari edge-tts/gTTS di-stream langsung
+# tanpa proses apa-apa. Samakan: keraskan file TTS dengan ffmpeg
+# memakai rantai SAMA seperti musik (lihat bot/player.py:
+# _LOUDNORM, _GAIN_DB, _LIMITER) sebelum di-stream.
+_TTS_AUDIO_FILTER = "loudnorm=I=-14:TP=-1.5:LRA=11,volume=10dB,alimiter=limit=0.891:level=false"
+
 
 class EdgeTTSEngine:
     """Adapter Edge TTS (library edge-tts) dengan interface yang sama
@@ -1074,6 +1082,31 @@ class TTUtilities(TeamTalk):
             self.privateMessage(user_id, f"Maaf: Bahasa tidak didukung ({e})")
             del self.user_translation_modes[user_id]  # Disable mode on error
 
+    def _perkeras_file_tts(self, path, user_id):
+        """Kerahkan file TTS dengan ffmpeg (rantai sama seperti musik).
+
+        Kembalikan path file hasil proses (mis. files/speech_loud.mp3).
+        Kalau ffmpeg gagal / file hasil kosong, kembalikan path asli +
+        PM (TTS tetap jalan, cuma tidak dikeraskan) — jangan pernah
+        matikan TTS gara-gara pengerasan gagal.
+        """
+        base, ext = os.path.splitext(path)
+        loud_path = base + "_loud" + ext
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-y", "-i", path,
+                 "-af", _TTS_AUDIO_FILTER,
+                 "-c:a", "libmp3lame", "-q:a", "4", loud_path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=30)
+            if (result.returncode == 0 and os.path.exists(loud_path)
+                    and os.path.getsize(loud_path) > 0):
+                return loud_path
+        except Exception:
+            pass
+        self.privateMessage(user_id, "Suara gagal dikeraskan, memakai suara biasa.")
+        return path
+
     def speak(self, text_to_speak, user_id, filename="speech.mp3"):
         """Handles speech synthesis in a separate thread using asyncio.run()."""
         def run_speech_synthesis():
@@ -1107,12 +1140,13 @@ class TTUtilities(TeamTalk):
                         tts = gTTS(text=text_to_speak, lang=detected_lang)
                         tts.save(os.path.join("files", filename))
                         self.privateMessage(user_id, f"Bahasa yang terdeteksi ({detected_lang}) tidak tersedia di Edge TTS, memakai gTTS.")
+                        path_suara = self._perkeras_file_tts(os.path.join("files", filename), user_id)
                         streamer = TeamTalk5.VideoCodec()
                         streamer.nCodec = 1
                         user = self.getUser(user_id)
                         channel_id = user.nChannelID
                         if channel_id == self.getMyChannelID():
-                            self.startStreamingMediaFileToChannel(ttstr(os.path.join("files", filename)), streamer)
+                            self.startStreamingMediaFileToChannel(ttstr(path_suara), streamer)
                         else:
                             pass
                         return
@@ -1157,12 +1191,14 @@ class TTUtilities(TeamTalk):
                     return
 
             if bytes_written > 0:
+                # Keraskan dulu (rantai sama seperti musik) baru stream.
+                path_suara = self._perkeras_file_tts(os.path.join("files", filename), user_id)
                 streamer = TeamTalk5.VideoCodec()
                 streamer.nCodec = 1
                 user = self.getUser(user_id) 
                 channel_id = user.nChannelID
                 if channel_id == self.getMyChannelID():
-                    self.startStreamingMediaFileToChannel(ttstr(os.path.join("files", filename)), streamer)
+                    self.startStreamingMediaFileToChannel(ttstr(path_suara), streamer)
                 else:
                     pass  # Handle cases where bot and user are not in the same channel
 
