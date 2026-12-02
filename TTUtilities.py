@@ -29,7 +29,7 @@ from bot.config_handler import ConfigHandler
 from bot.help import HelpCommands
 import string
 import yt_dlp
-from bot.player import Player, _song_key, _same_song, _EQ_PRESETS, fetch_lyrics, search_lyrics, split_lyrics_text, parse_lyrics_query, track_lyrics_query, resolve_spotify_link, _RADIO_STATIONS, _radio_station_by_name
+from bot.player import Player, _song_key, _same_song, _EQ_PRESETS, fetch_lyrics, search_lyrics, split_lyrics_text, parse_lyrics_query, track_lyrics_query, resolve_spotify_link, _RADIO_STATIONS, _radio_station_by_name, _SEARCH_MIN_SCORE
 from bot.account import Account
 from bot.auto_update import AutoUpdater, parse_enabled
 
@@ -888,6 +888,12 @@ class TTUtilities(TeamTalk):
                 elif first_word == "video":
                     self.handle_video(textmessage)
                     return
+                elif first_word == "sv":
+                    # Pengalih layanan (2 Des 2026, perintah Emon — KHAS
+                    # NADIA: sv yt / sv ytm; BUKAN podcast ala
+                    # MediaStreamer). "sv" saja tampilkan daftar layanan.
+                    self.handle_service(textmessage)
+                    return
                 elif first_word == "help":
                     self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
                 Oleh tim Blind Masters
@@ -1094,6 +1100,11 @@ class TTUtilities(TeamTalk):
         elif textmessage.szMessage.startswith(ttstr("/video")):
             # HARUS sebelum "/v" (volume) di bawah — "/video" diawali "/v".
             self.handle_video(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/sv")):
+            # Pengalih layanan (2 Des 2026, perintah Emon): "/sv" saja
+            # tampilkan daftar layanan, "/sv yt ..." YouTube biasa,
+            # "/sv ytm ..." YouTube Musik.
+            self.handle_service(textmessage)
         elif textmessage.szMessage.startswith(ttstr("+")):
             self.handle_seek_forward(textmessage)
         elif textmessage.szMessage.startswith(ttstr("-")):
@@ -1733,7 +1744,10 @@ class TTUtilities(TeamTalk):
                 self.privateMessage(user_id, "Tautan Spotify-nya nggak bisa dibaca, coba tautan lain ya.")
                 return
             query = f"{artist} {title}".strip() if artist else title
-            self._search_and_play(textmessage, query)
+            # Tautan Spotify = pilihan eksplisit user: JANGAN tolak
+            # skornya (check_threshold=False) — judulnya dari Spotify
+            # sendiri, jadi kalaupun skornya rendah tetap dicoba.
+            self._search_and_play(textmessage, query, check_threshold=False)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2207,7 +2221,11 @@ class TTUtilities(TeamTalk):
     def _play_video_index(self, index, announce=True):
         """Putar video di antrean video pada `index` (dipakai /video,
         /n, /b, dan lanjut otomatis saat video habis). Kembalikan
-        True kalau berhasil diputar, False kalau indeks tidak valid.
+        True kalau berhasil diputar, False kalau indeks tidak valid
+        ATAU videonya gagal dimuat dan antrean sudah habis (semua
+        video berikutnya juga gagal). Kalau videonya gagal tapi masih
+        ada video berikutnya, OTOMATIS coba berikutnya (2 Des 2026,
+        pisah tegas) dan kembalikan hasil video berikutnya itu.
         Video diputar dengan is_video=True — TIDAK menyentuh keadaan
         musik (seed picker, riwayat autoplay, recent_history).
         announce=True: PM "Memutar video: ..." ke peminta terakhir;
@@ -2225,13 +2243,47 @@ class TTUtilities(TeamTalk):
             self.player.video_index = index
             self.player.current_link = link
             self.loading_new_track = True
+            _ok = None
             try:
                 if getattr(self.player, "is_playing", False):
                     self.player.stop_for_replace()
                 self.enableVoiceTransmission(True)
-                self.player.play_stream(link, by_user=True, is_video=True)
+                # play_stream kembalikan True kalau stream berhasil
+                # dimulai, False kalau gagal dimuat (mis. video
+                # unavailable / ekstraksi gagal).
+                _ok = self.player.play_stream(link, by_user=True, is_video=True)
             finally:
                 self.loading_new_track = False
+            if _ok is False:
+                # VIDEO GAGAL DIMUAT (2 Des 2026, pisah tegas): jangan
+                # berhenti diam — coba video berikutnya di antrean.
+                _uid = getattr(self, "_last_music_requester_id", None)
+                _results = self.player.video_results or []
+                _has_next = (self.player.video_index + 1) < len(_results)
+                if _has_next:
+                    if _uid:
+                        try:
+                            self.privateMessage(
+                                _uid, f"Hmm, video '{title}' nggak bisa "
+                                f"diputar nih, Nadia cobain video berikutnya "
+                                f"ya 🎬")
+                        except Exception:
+                            pass
+                    return self._play_next_video(announce=True)
+                # Antrean habis — berhenti bersih + beri kabar (jangan diam).
+                self.player.video_results = []
+                self.player.video_index = 0
+                self.player._current_is_video = False
+                self.player._current_kind = "music"
+                self._stop_playback_cleanup()
+                if _uid:
+                    try:
+                        self.privateMessage(
+                            _uid, f"Video '{title}' nggak bisa diputar, "
+                            f"dan daftar videonya udah habis nih 🎬")
+                    except Exception:
+                        pass
+                return False
             shown = self.player._media_title or title
             if announce:
                 user_id = getattr(self, "_last_music_requester_id", None)
@@ -2289,26 +2341,32 @@ class TTUtilities(TeamTalk):
             self.player.stop_for_replace()
             self.player.current_link = None
 
-    def handle_video(self, textmessage: TextMessage):
-        """Video YouTube biasa (/video): MODE VIDEO terpisah dari musik
-        (2 Des 2026, perintah Emon "Sediakan juga ya layanan video
-        YouTube" — takut ada yang mau muter video tapi tidak ada
+    def handle_video(self, textmessage: TextMessage, query=None):
+        """Video YouTube biasa (/video, alias sv yt): MODE VIDEO terpisah
+        dari musik (2 Des 2026, perintah Emon "Sediakan juga ya layanan
+        video YouTube" — takut ada yang mau muter video tapi tidak ada
         layanannya). /video (tanpa argumen) tampilkan antrean video +
         cara pakai; /video <kata kunci> cari video YouTube biasa lalu
         putar yang pertama (antrean = hasil pencarian, BUKAN antrean
         musik); /video <tautan YouTube> putar tautan itu sebagai video.
-        Video boleh apa saja (ceramah, podcast, vlog, berita) — TIDAK
-        disaring filter lagu. Video TIDAK masuk antrean/rekomendasi
-        musik dan TIDAK memicu autoplay musik; habis satu video lanjut
-        ke video berikutnya di antrean video, atau berhenti.
-        Di PM bisa kata polos ("video <kata kunci>"); di channel
-        wajib "/video <kata kunci>". Konfirmasi ke PM pengirim."""
+        Video boleh apa saja (ceramah, podcast, vlog, berita, musik) —
+        TIDAK disaring filter lagu (YouTube biasa itu umum, isinya apa
+        saja termasuk musik — klarifikasi Emon 2 Des ~13:02 WIB).
+        Video TIDAK masuk antrean/rekomendasi musik dan TIDAK memicu
+        autoplay musik; habis satu video lanjut ke video berikutnya di
+        antrean video, atau berhenti. Di PM bisa kata polos
+        ("video <kata kunci>"); di channel wajib "/video <kata kunci>".
+        Konfirmasi ke PM pengirim. query: dipakai "sv yt <kata>" —
+        kalau diisi, pakai itu sebagai argumen (jangan parsing pesan)."""
         user = self.getUser(textmessage.nFromUserID)
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
-        parts = ttstr(textmessage.szMessage).strip().split(" ", 1)
-        arg = parts[1].strip() if len(parts) > 1 else ""
+        if query is None:
+            parts = ttstr(textmessage.szMessage).strip().split(" ", 1)
+            arg = parts[1].strip() if len(parts) > 1 else ""
+        else:
+            arg = (query or "").strip()
         if arg == "":
             # Tanpa argumen: tampilkan antrean video + cara pakai.
             results = self.player.video_results or []
@@ -2330,13 +2388,16 @@ class TTUtilities(TeamTalk):
         # berhentiin dikerjakan _play_video_index (stop_for_replace,
         # mekanisme /n) tepat sebelum videonya diputar.
         self._last_music_requester_id = textmessage.nFromUserID
+        # PM MODE (2 Des 2026, pisah tegas): beri tahu peminta kalau
+        # ini YouTube biasa (bukan YouTube Musik) — berlaku buat kata
+        # kunci MAUPUN tautan langsung.
+        self.privateMessage(textmessage.nFromUserID, "Nadia cariin videonya di YouTube dulu ya! 🎬")
         if arg.startswith("http"):
             # Tautan langsung: antrean video cuma tautan itu.
             self.player.video_results = [{"title": arg, "link": arg, "channel": ""}]
             self.player.video_index = 0
             self._play_video_index(0)
             return
-        self.privateMessage(textmessage.nFromUserID, "Mencari video...")
         self.player.search_videos(
             arg,
             callback=lambda results: self._on_video_results(
@@ -2355,17 +2416,89 @@ class TTUtilities(TeamTalk):
         else:
             self.privateMessage(textmessage.nFromUserID, f"Tidak ada video untuk '{query}'.")
 
-    def handle_youtube_search(self, textmessage: TextMessage):
+    def handle_service(self, textmessage: TextMessage):
+        """Pengalih layanan "sv" (2 Des 2026, perintah Emon — KHAS NADIA,
+        bukan jiplak MediaStreamer: di MediaStreamer "sv" itu podcast,
+        di Nadia "sv" itu pengalih layanan).
+        - "sv" saja: tampilkan daftar layanan (yt / ytm).
+        - "sv yt <kata/tautan>": cari + putar dari YouTube biasa
+          (perilaku SAMA seperti /video: antrean video sendiri,
+          gagal -> coba berikutnya, PM mode YouTube biasa).
+        - "sv yt" saja: tampilkan antrean video / konfirmasi layanan
+          YouTube biasa (sama seperti /video saja).
+        - "sv ytm <kata>": cari + putar dari YouTube Musik (perilaku
+          SAMA seperti /p: ambang skor rendah berlaku, PM "silakan
+          ganti ke YouTube biasa" kalau skor rendah).
+        - "sv ytm" saja: konfirmasi layanan YouTube Musik + lagu yang
+          sedang diputar (kalau ada).
+        "P" TETAP buat musik cepat (YouTube Musik); /video TETAP jalan
+        sebagai alias sv yt. Di PM bisa kata polos ("sv ..."); di
+        channel wajib "/sv ...". Pesan gaya Nadia (imut, hangat)."""
+        user = self.getUser(textmessage.nFromUserID)
+        if user.nChannelID is not self.getMyChannelID():
+            self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
+            return
+        # Argumen sesudah "sv": layanan + kata kunci (boleh kosong).
+        parts = ttstr(textmessage.szMessage).strip().split(None, 1)
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if not rest:
+            # "sv" saja: daftar layanan.
+            self.privateMessage(
+                textmessage.nFromUserID,
+                "Hai, ini layanan Nadia! 🎵\n"
+                "yt = YouTube biasa (video dan musik)\n"
+                "ytm = YouTube Musik (musik aja)\n"
+                "Ketik sv yt <kata kunci> atau sv ytm <kata kunci> ya!")
+            return
+        svc_parts = rest.split(None, 1)
+        service = svc_parts[0].lower()
+        query = svc_parts[1].strip() if len(svc_parts) > 1 else ""
+        if service == "yt":
+            # YouTube biasa: delegasi ke handle_video (sama persis
+            # seperti /video; query kosong = tampilkan antrean video).
+            self.handle_video(textmessage, query=query)
+            return
+        if service == "ytm":
+            if not query:
+                # "sv ytm" saja: konfirmasi layanan + lagu yang jalan.
+                _now = getattr(self.player, "_media_title", "") or ""
+                _playing = getattr(self.player, "is_playing", False)
+                if _now and _playing:
+                    _msg = (f"Layanan YouTube Musik 🎵\n"
+                            f"Lagi diputar: {_now}\n"
+                            f"Ketik sv ytm <judul lagu> buat cari lagu ya!")
+                else:
+                    _msg = (f"Layanan YouTube Musik 🎵\n"
+                            f"Ketik sv ytm <judul lagu> buat cari lagu, "
+                            f"atau /p <judul lagu> ya!")
+                self.privateMessage(textmessage.nFromUserID, _msg)
+                return
+            # YouTube Musik: delegasi ke handle_youtube_search (sama
+            # persis seperti /p, termasuk ambang skor rendah).
+            self.handle_youtube_search(textmessage, query=query)
+            return
+        # Layanan tidak dikenal: tampilkan daftar layanan.
+        self.privateMessage(
+            textmessage.nFromUserID,
+            f"Hmm, layanan '{service}' nggak ada nih. Nadia punya dua "
+            f"layanan ya: yt (YouTube biasa) dan ytm (YouTube Musik). "
+            f"Ketik sv yt <kata kunci> atau sv ytm <kata kunci>!")
+
+    def handle_youtube_search(self, textmessage: TextMessage, query=None):
+        """Cari + putar lagu dari YouTube Musik (/p; alias sv ytm).
+        query: dipakai "sv ytm <kata>" — kalau diisi, pakai itu
+        sebagai kata kunci (jangan parsing pesan)."""
         user=self.getUser(textmessage.nFromUserID)
         if user.nChannelID is not self.getMyChannelID():
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
 
-        try:
-            _, query = ttstr(textmessage.szMessage).split(" ", 1)
-        except ValueError:
-            self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
-            return
+        if query is None:
+            try:
+                _, query = ttstr(textmessage.szMessage).split(" ", 1)
+            except ValueError:
+                self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
+                return
         query = (query or "").strip()
         if not query:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
@@ -2386,13 +2519,17 @@ class TTUtilities(TeamTalk):
             return
         self._search_and_play(textmessage, query)
 
-    def _search_and_play(self, textmessage: TextMessage, query):
+    def _search_and_play(self, textmessage: TextMessage, query,
+                         check_threshold=True):
         """Cari di YouTube lalu putar hasil pertama (jalur /p biasa;
         dipakai juga buat tautan Spotify sesudah judulnya didapat
         dari oEmbed). INTERUPSI (2 Des 2026, perintah Emon): /p
         langsung gantiin lagu yang sedang jalan — JANGAN nolak.
         Yang berhentiin dikerjakan _on_search_results
-        (_interrupt_current) tepat sebelum lagu barunya diputar."""
+        (_interrupt_current) tepat sebelum lagu barunya diputar.
+        check_threshold=True (bawaan, /p kata kunci): tolak hasil
+        skor rendah (pisah tegas); False buat tautan Spotify
+        (pilihan eksplisit user, jangan ditolak skornya)."""
         try:
             self.privateMessage(textmessage.nFromUserID, "Mencari...")
             self._last_music_requester_id = textmessage.nFromUserID
@@ -2401,7 +2538,8 @@ class TTUtilities(TeamTalk):
             self.player.search_youtube(
                 query,
                 callback=lambda results: self._on_search_results(
-                    textmessage, query, results))
+                    textmessage, query, results,
+                    check_threshold=check_threshold))
         except ValueError:
             self.privateMessage(textmessage.nFromUserID, "Perintah tidak valid. Cara pakai: /p <kata_kunci>")
 
@@ -2426,12 +2564,39 @@ class TTUtilities(TeamTalk):
             callback=lambda results: self._on_search_results(
                 textmessage, query, results))
 
-    def _on_search_results(self, textmessage: TextMessage, query, results):
+    def _on_search_results(self, textmessage: TextMessage, query, results,
+                           check_threshold=False):
         """Callback hasil pencarian (YouTube / SoundCloud): putar hasil
-        pertama, lalu ambil rekomendasi + prefetch di latar."""
+        pertama, lalu ambil rekomendasi + prefetch di latar.
+        check_threshold=True HANYA buat /p cari lagu (Tier 1/2) —
+        pisah TEGAS (2 Des 2026, perintah Emon): YouTube Musik isinya
+        musik semua, jadi kalau hasil terbaik skornya di bawah
+        _SEARCH_MIN_SCORE, itu BUKAN lagu yang dicari — JANGAN diputar
+        (tolak + sarankan /video), dan JANGAN hentikan lagu yang sedang
+        jalan. check_threshold=False buat /p sc: + tautan Spotify
+        (pilihan eksplisit user, skor tidak dipakai)."""
         user = self.getUser(textmessage.nFromUserID)
         print(f"[search] callback mulai, hasil={len(results) if results else 0}")
         if results:
+            # AMBANG SKOR (pisah tegas): hasil terbaik terlalu jelek =
+            # bukan yang dicari (mis. "nadia omara" -> "Radio Tengah
+            # Malam", skor 8). Tolak sebelum interupsi apa pun, supaya
+            # lagu yang sedang jalan TETAP jalan.
+            if check_threshold:
+                _top = results[0] if isinstance(results[0], dict) else {}
+                _top_score = _top.get("_score")
+                if _top_score is not None and _top_score < _SEARCH_MIN_SCORE:
+                    print(f"[search] tolak skor rendah: '{query}' -> "
+                          f"'{_top.get('title', '')}' (skor {_top_score} < "
+                          f"{_SEARCH_MIN_SCORE})")
+                    _msg = (f"Hmm, lagu '{query}' nggak ketemu di YouTube "
+                            f"Musik nih, silakan ganti ke YouTube biasa "
+                            f"(/video) untuk menggunakan video dan musik ya 🎵")
+                    if textmessage.nMsgType == TextMsgType.MSGTYPE_USER:
+                        self.privateMessage(textmessage.nFromUserID, _msg)
+                    else:
+                        self.send_message(_msg)
+                    return
             self.player.search_results = results
             self.player.current_search_index = 0
             self.player.save_search_user()

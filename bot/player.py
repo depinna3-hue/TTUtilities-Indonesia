@@ -983,6 +983,13 @@ def _rank_search_results(query, results):
         channel = item.get("channel", "") if isinstance(item, dict) else ""
         score, why = _search_rank_score(query, q_words, title, channel)
         scored.append((idx, score, why, item))
+        # Tempel skor ke item (2 Des 2026, pisah tegas): _on_search_results
+        # memakainya buat ambang _SEARCH_MIN_SCORE — hasil terbaik yang
+        # skornya terlalu rendah ditolak, bukan diputar. Kunci "_score"
+        # cuma metadata (int) dan ikut tersimpan JSON tanpa efek.
+        if isinstance(item, dict):
+            item["_score"] = score
+            item["_score_why"] = why
     # Skor tertinggi dulu; seri = indeks asli terkecil dulu.
     scored.sort(key=lambda t: (-t[1], t[0]))
     ranked = [item for _, _, _, item in scored]
@@ -1034,6 +1041,16 @@ def _rank_search_results(query, results):
 # ---------------------------------------------------------------------------
 
 _PICKER_GOOD = 25            # Ambang skor: calon di bawah ini tidak dipilih.
+_SEARCH_MIN_SCORE = 25        # Ambang skor /p (2 Des 2026, perintah Emon:
+                              # YouTube Musik isinya musik semua — kalau hasil
+                              # terbaik skornya di bawah ini, itu BUKAN lagu
+                              # yang dicari, JANGAN diputar; tolak + sarankan
+                              # /video. Sama dengan _PICKER_GOOD: skor 25 =
+                              # semua kata query cocok (+25) — di bawah itu
+                              # cuma cocok sebagian (mis. 1 kata dari 2).
+                              # Contoh tolak: "Radio Tengah Malam" buat
+                              # "nadia umara" (skor 8). Contoh terima:
+                              # "Cinta Tak Salah" (skor 86).
 _PICKER_MAX_HISTORY = 500    # Maks lagu di riwayat disk.
 _PICKER_MIN_SEC = 60         # Durasi minimal lagu (detik).
 _PICKER_MAX_SEC = 600        # Durasi maksimal lagu (detik).
@@ -3825,9 +3842,17 @@ class Player(mpv.MPV):
             self.observe_property('idle-active', self._on_idle_active)
             print(f"[player] observe idle-active selesai")
             print(f"[player] play_stream selesai: {self._media_title}")
+            # Kembalikan True kalau stream berhasil dimulai (2 Des 2026,
+            # pisah tegas): pemanggil video (_play_video_index) memakai
+            # ini buat tahu videonya gagal dimuat lalu coba berikutnya.
+            # Pemanggil lama mengabaikan nilai balik, jadi aman.
+            return True
 
         except Exception as e:
             print(f"Error playing stream: {e}")
+            # Gagal (mis. video unavailable / ekstraksi gagal): beri tahu
+            # pemanggil lewat False — jangan diam saja.
+            return False
 
     def _play_downloaded(self, link, info):
         """Unduh audio ke file lokal lalu putar file itu (fallback).
