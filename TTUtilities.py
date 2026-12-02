@@ -31,6 +31,7 @@ import string
 import yt_dlp
 from bot.player import Player, _song_key, _same_song, _EQ_PRESETS, fetch_lyrics, search_lyrics, split_lyrics_text, parse_lyrics_query, track_lyrics_query, resolve_spotify_link, _RADIO_STATIONS, _radio_station_by_name
 from bot.account import Account
+from bot.auto_update import AutoUpdater, parse_enabled
 
 def load_messages(filename):
     with open(filename, "r", encoding="utf-8") as f:
@@ -235,7 +236,18 @@ class TTUtilities(TeamTalk):
         if self.teamtalk_license_config['license_name'] is not None and self.teamtalk_license_config['license_key'] is not None:
             TeamTalk5.setLicense(ttstr(self.teamtalk_license_config['license_name']), ttstr(self.teamtalk_license_config['license_key']))
 
-        self.check_for_updates()
+        # Auto-update + auto-restart (2 Des 2026, Emon: versi GitHub
+        # boleh perbarui + restart sendiri saat ada update; Nadia di
+        # Istana Immortal TETAP MANUAL). Updater dibuat di sini, tapi
+        # thread-nya baru jalan sesudah bot masuk channel (lihat
+        # _start_auto_update, dipanggil dari onCmdMyselfLoggedIn)
+        # supaya pengumuman update sampai ke channel. Saklar mati:
+        # env TT_AUTO_UPDATE=0 (diutamakan, buat Railway) atau config
+        # [bot] auto_update=0; kalau mati, TIDAK ADA cek / unduh /
+        # restart otomatis sama sekali. Bawaan NYALA (pengguna GitHub).
+        self.auto_updater = self._make_auto_updater()
+        self._auto_update_started = False
+
         try:
             print("Initializing audio devices...")
             input_device_id = self._find_music_input_device()
@@ -282,40 +294,6 @@ class TTUtilities(TeamTalk):
         characters = string.ascii_letters + string.digits
         return ''.join(random.choice(characters) for i in range(length))
 
-    def check_for_updates(self):
-        current_version = "2.2.3"
-        update_url = "https://blindmasters.org/TTUtilities/version.txt"
-        download_url = "https://blindmasters.org/TTUtilities/TTUtilities.zip"
-
-        try:
-            response = requests.get(update_url)
-            response.raise_for_status()
-
-            server_version = response.text.strip()
-
-            if server_version > current_version:
-                print(f"A new version has been detected: {server_version}")
-                response = requests.get(download_url, stream=True)
-                response.raise_for_status()
-
-                total_size = int(response.headers.get('content-length', 0))
-                block_size = 4096
-                with open("TTUtilities.zip", "wb") as f:
-                    for data in tqdm(response.iter_content(block_size), total=total_size / block_size, unit='KiB'):
-                        f.write(data)
-
-                with zipfile.ZipFile("TTUtilities.zip", "r") as zip_ref:
-                    zip_ref.extractall(".")
-
-                print("Update downloaded and extracted successfully!")
-                input("Press Enter to quit.")
-                sys.exit(0)
-            else:
-                print("No updates found.")
-
-        except requests.exceptions.RequestException as e:
-            print(f"Failed to check for updates")
-
     def onConnectSuccess(self):
         print("Connected successfully!")
         self.doLogin(ttstr(self.bot_config["nickname"]), ttstr(self.server_config["username"]), ttstr(self.server_config["password"]), ttstr(self.bot_config["client_name"]))
@@ -334,6 +312,95 @@ class TTUtilities(TeamTalk):
         os.execv(sys.executable, [sys.executable] + sys.argv)
         os._exit(0)
 
+    # -- auto-update + auto-restart (2 Des 2026, Emon) --
+    def _make_auto_updater(self):
+        """Bangun AutoUpdater. Saklar mati (diutamakan): env
+        TT_AUTO_UPDATE; kalau env tidak diset, pakai config [bot]
+        auto_update (bawaan "1" = nyala). Kalau mati, updater tetap
+        dibuat tapi enabled=False — tidak ada cek/unduh/restart."""
+        env_val = os.environ.get("TT_AUTO_UPDATE")
+        if env_val is not None:
+            enabled = parse_enabled(env_val, True)
+        else:
+            try:
+                cfg_val = self.bot_config.get("auto_update", "1")
+            except Exception:
+                cfg_val = "1"
+            enabled = parse_enabled(cfg_val, True)
+        return AutoUpdater(
+            bot_dir=".",
+            enabled=enabled,
+            announce_fn=self._auto_update_announce,
+            is_idle_fn=self._auto_update_is_idle,
+            restart_fn=self._auto_update_restart,
+        )
+
+    def _auto_update_announce(self, text):
+        """Pengumuman update ke channel (teks, gaya Nadia)."""
+        try:
+            self.send_broadcast_message(text)
+        except Exception as exc:
+            print(f"[auto-update] gagal umumkan ke channel: {exc}")
+
+    def _auto_update_is_idle(self):
+        """True kalau bot lagi sepi dan aman di-restart: tidak ada
+        lagu bunyi, tidak sedang ganti lagu, tidak ada TTS, dan
+        autoplay tidak sedang mengantre lagu berikutnya."""
+        try:
+            if getattr(self.player, "is_playing", False):
+                return False
+            if getattr(self, "loading_new_track", False):
+                return False
+            speech = getattr(self, "speech_thread", None)
+            if speech is not None and speech.is_alive():
+                return False
+            # Autoplay nyala + masih ada lagu di daftar + daftar belum
+            # habis = lagu berikutnya akan jalan sebentar lagi.
+            if getattr(self, "autoplay", False):
+                results = getattr(self.player, "search_results", None)
+                if results and not getattr(self, "_autoplay_exhausted",
+                                           False):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _auto_update_restart(self):
+        """Restart bot pakai kode baru (pola yang sama seperti
+        reconnect): execv jalan ulang proses ini dengan perintah yang
+        sama. Diumumkan dulu ke channel supaya pengguna tidak kaget."""
+        try:
+            self.send_broadcast_message(
+                "Nadia restart dulu ya, bentar aja, terus balik lagi "
+                "pakai update yang baru.")
+        except Exception:
+            pass
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        try:
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+        except Exception:
+            pass
+        os._exit(0)
+
+    def _start_auto_update(self):
+        """Jalankan thread updater (daemon) — sekali saja, sesudah bot
+        masuk channel supaya pengumuman sampai. Kalau saklar mati,
+        thread TIDAK dibuat sama sekali."""
+        if getattr(self, "_auto_update_started", False):
+            return
+        self._auto_update_started = True
+        updater = getattr(self, "auto_updater", None)
+        if updater is None or not updater.enabled:
+            print("[auto-update] mati (TT_AUTO_UPDATE=0 / auto_update=0)"
+                  " — tidak ada cek/unduh/restart otomatis")
+            return
+        print("[auto-update] nyala — cek GitHub tiap 6 jam")
+        thread = Thread(target=updater.run_loop, daemon=True)
+        thread.start()
+
     def onCmdMyselfLoggedIn(self, userid, useraccount):
         print("Logged in successfully")
         while True:
@@ -345,6 +412,10 @@ class TTUtilities(TeamTalk):
         self.doJoinChannelByID(channel_id, ttstr(self.bot_config['channel_password']))
         self.subscribe_user_messages()
         self.subscribe_channel_messages()
+        # Auto-update mulai di sini (sesudah masuk channel) supaya
+        # pengumuman update sampai ke channel; cuma sekali (flag di
+        # dalam _start_auto_update) walau login ulang sesudah ditendang.
+        self._start_auto_update()
         if self.bot_config["status_message"] is not None:
             self.doChangeStatus(ttstr(self.bot_config["gender"]), ttstr(self.bot_config["status_message"]))
         else:

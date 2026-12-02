@@ -534,6 +534,11 @@ class ConfigHandler:
                 "blacklist_mode": bot_section.getint("blacklist_mode"),
                 "video_deletion_timer": bot_section.getint("video_deletion_timer"),
                 "banned_countries": bot_section.get("banned_countries", "").split(","),
+                # Auto-update (2 Des 2026): "1" = nyala (bawaan, buat
+                # pengguna GitHub), "0" = mati total. Env TT_AUTO_UPDATE
+                # mengalahkan nilai ini. .get() + default supaya
+                # config.ini lama (tanpa kunci ini) tetap jalan.
+                "auto_update": bot_section.get("auto_update", "1"),
             }
         except (configparser.Error, KeyError, configparser.NoSectionError, configparser.NoOptionError, ValueError) as e:
             print(f"Config file error: {e}")

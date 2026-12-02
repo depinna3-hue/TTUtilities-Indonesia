@@ -1,3 +1,7 @@
+New in version 2.2.4:
+* Auto-update + auto-restart: the bot checks GitHub every 6 hours (and once when it joins its channel). When a new version is found, it announces it in the channel, downloads it in the background, and restarts automatically once no song is playing (never in the middle of a song). Your config.ini, cookies.txt, blacklist.txt and files/ folder are never overwritten.
+* Kill switch: set the environment variable TT_AUTO_UPDATE=0 (or auto_update=0 in the [bot] section of config.ini) to disable auto-update completely - the bot will never check, download or restart on its own. Default is ON for GitHub users; the Istana Immortal bot keeps it OFF and stays manual.
+* The old blindmasters.org updater (check_for_updates) is replaced by the new GitHub updater. Each code release must raise the number in the VERSION file so that ZIP users get the update too.
 New in version 2.2.1:
 hot fix update,Fixes some miner bugs.
 Important: Please backup your config file and recreate another one due to a problem resulted in some missing settings in the configuration. Also on windows:Please run the bot from source. We can't compile it right now due to some problems that has not yet been resolved, We are exploring solutions for embedding "yt-dlp" plugins in the compiled version but it seems this doesn't work as expected. Please use the source until further notice.
