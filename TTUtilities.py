@@ -856,7 +856,7 @@ class TTUtilities(TeamTalk):
         if textmessage.nMsgType != TextMsgType.MSGTYPE_USER and re.search(pattern, ttstr(textmessage.szMessage), re.IGNORECASE):
             # Filter kata kasar: bot sendiri dan admin dikecualikan.
             sender_username = ttstr(textmessage.szFromUsername)
-            sender_is_admin = sender_username.lower() in [u.strip().lower() for u in self.accounts_config["authorized_users"]]
+            sender_is_admin = self.is_admin_user(textmessage.nFromUserID, sender_username)
             if textmessage.nFromUserID == self.getMyUserID() or sender_is_admin:
                 pass
             else:
@@ -3967,11 +3967,32 @@ class TTUtilities(TeamTalk):
                 self.last_command_sender_id = None
                 self.last_command_sender_username = None
 
+    def is_admin_user(self, user_id: int, username: str) -> bool:
+        """Admin robot: nama ada di authorized_users ATAU admin server
+        TeamTalk (USERTYPE_ADMIN). Tipe server dicek langsung tiap
+        perintah supaya admin server yang sudah online sebelum Nadia
+        nyala, atau sesudah Nadia restart, tetap dikenali tanpa harus
+        login ulang (auto-add di onCmdUserLoggedIn cuma jalan pas login
+        dan hilang tiap restart)."""
+        lowered = [u.strip().lower() for u in self.accounts_config["authorized_users"]]
+        if username.lower() in lowered:
+            return True
+        try:
+            user = self.getUser(user_id)
+        except Exception:
+            return False
+        if user is None:
+            return False
+        try:
+            return user.uUserType == UserType.USERTYPE_ADMIN
+        except Exception:
+            return False
+
     def handle_admin_commands(self, textmessage: TextMessage):
         username = ttstr(textmessage.szFromUsername)
         user=self.getUser(textmessage.nFromUserID)
         user_ip=ttstr(user.szIPAddress)
-        if username.lower() in [u.strip().lower() for u in self.accounts_config["authorized_users"]]:
+        if self.is_admin_user(textmessage.nFromUserID, username):
             if textmessage.szMessage == ttstr("/reboot"):
                 if user_ip in self.ssh_config['allowed_ips']:
                     self.send_broadcast_message("Perhatian, server sedang dimulai ulang...")
