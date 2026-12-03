@@ -802,23 +802,50 @@ class TTUtilities(TeamTalk):
             if message:
                 last_space = chunk.rfind(" ")
                 if last_space != -1:
-                    chunk = chunk[:last_space]
+                    # Urutan penting: ambil sisa kata dari chunk ASLI
+                    # dulu, baru potong chunk — kalau dibalik, kata yang
+                    # terpotong di batas chunk HILANG (bug lama: /search
+                    # kehilangan kata, ketahuan tes _send_help 3 Des 2026).
                     message = chunk[last_space + 1:] + message
+                    chunk = chunk[:last_space]
             chunks.append(chunk)
         return chunks
 
     def _send_help(self, user_id):
         """Kirim daftar perintah ke PM pengguna. Dipakai /help di channel
         maupun di PM — bantuan SELALU lewat PM supaya channel tidak
-        kebanjiran ~40 pesan (3 Des 2026: /help di channel sebelumnya
-        diam karena handler-nya cuma jalan untuk PM)."""
-        self.privateMessage(user_id, """TeamTalk Utilities
-                Oleh tim Blind Masters
-                https://blindmasters.org""")
-        self.privateMessage(user_id, "Perintah yang tersedia:")
+        kebanjiran pesan.
+        Isi digabung jadi satu teks lalu dipotong per 500 karakter
+        (split_long_message) supaya tidak mengirim ~50 PM beruntun:
+        kiriman beruntun sebanyak itu rawan kena batas banjir TeamTalk
+        dan tidak kebaca screen reader (3 Des 2026: /help di PM Emon
+        diam tanpa error di log — 47 perintah = 49 PM beruntun)."""
+        lines = ["TeamTalk Utilities",
+                 "Oleh tim Blind Masters",
+                 "https://blindmasters.org",
+                 "",
+                 "Perintah yang tersedia:"]
         for command, description in self.commands.items():
-            message = f"{command} : {description}"
-            self.privateMessage(user_id, message)
+            lines.append(f"{command} : {description}")
+        # Gabung baris UTUH per PM (<=500 karakter) — jangan potong di
+        # tengah baris supaya nama perintah tetap utuh dan kebaca screen
+        # reader. Baris tunggal yang lebih dari 500 karakter dipotong
+        # pakai split_long_message.
+        chunks = []
+        current = ""
+        for line in lines:
+            parts = [line] if len(line) <= 500 else self.split_long_message(line)
+            for part in parts:
+                if current and len(current) + 1 + len(part) > 500:
+                    chunks.append(current)
+                    current = part
+                else:
+                    current = part if not current else current + "\n" + part
+        if current:
+            chunks.append(current)
+        print(f"[help] kirim bantuan ke user {user_id}: {len(chunks)} pesan")
+        for chunk in chunks:
+            self.privateMessage(user_id, chunk)
 
     def onCmdUserTextMessage(self, textmessage: TextMessage):
         print(f"Message received: {ttstr(textmessage.szMessage)} from {ttstr(textmessage.szFromUsername)}")
