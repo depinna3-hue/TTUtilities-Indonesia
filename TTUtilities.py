@@ -70,6 +70,30 @@ _DEFAULT_TTS_VOICE = "id-ID-GadisNeural"
 # _LOUDNORM, _GAIN_DB, _LIMITER) sebelum di-stream.
 _TTS_AUDIO_FILTER = "loudnorm=I=-14:TP=-1.5:LRA=11,volume=10dB,alimiter=limit=0.891:level=false"
 
+# Pengaturan TTS per pengguna (3 Des 2026 — Emon: pengaturan HARUS
+# tersimpan supaya saat robot restart suaranya tetap keras). Disimpan
+# di tts_settings.json (repo root, ikut ke GitHub + image deploy)
+# dengan kunci USERNAME (stabil — user_id TeamTalk berubah tiap
+# login, dan onCmdUserLoggedOut menghapus pengaturan dari memori).
+# Bot memuatnya saat startup; tiap perubahan perintah /voice /rate
+# /pitch /volume /ld langsung ditulis balik ke file (atomik .tmp +
+# os.replace, pola sama seperti favorites.txt) + dicatat ke log.
+# CATATAN deploy: file runtime di container HANYA bertahan sampai
+# redeploy; sebelum deploy, sinkronkan dulu isi file ini dari log
+# live bot (baris "[tts-settings] disimpan: {...}" terakhir) supaya
+# perubahan terakhir Emon ikut ke image baru (lihat
+# sync-tts-settings.sh di workspace).
+_TTS_SETTINGS_FILE = "tts_settings.json"
+
+# Jeda maksimum musik menunggu pengumuman TTS /p MULAI di-stream
+# (3 Des 2026): dulu musik mulai ~12 dtk sesudah /p sehingga TTS
+# sempat ngomong dulu; sesudah perbaikan cepat musik mulai ~4-6 dtk
+# sehingga pengumuman (sintesis ~3-8 dtk) ketutup musik. Menunggu
+# pengumuman MULAI saja (bukan selesai) — total mulai ~10 dtk,
+# masih jauh lebih cepat dari 70 dtk dulu; kalau TTS gagal, musik
+# tetap jalan sesudah timeout ini.
+_TTS_ANNOUNCE_WAIT_SECS = 6.0
+
 # Variasi kalimat pengumuman TTS otomatis (2 Des 2026 — Emon: JANGAN
 # monoton dan JANGAN pendek; harus bagus, agak panjang dikit, dan
 # BERVARIASI tiap lagu, gaya Nadia yang ramah/imut, pakai kalimat
@@ -178,6 +202,11 @@ class TTUtilities(TeamTalk):
         self.blacklist_mode=None
         self.speech_engine = EdgeTTSEngine()
         self.user_speech_settings = {}
+        # Pengaturan TTS tahan restart: muat dari tts_settings.json
+        # (kunci username) ke _tts_settings_by_name; cache user_id
+        # di user_speech_settings tetap diisi sesuai kebutuhan.
+        self._tts_settings_by_name = {}
+        self._load_tts_settings()
         self.speech_thread = None
         self.voice_thread = None
         self.duration_bans = {}
@@ -468,7 +497,9 @@ class TTUtilities(TeamTalk):
                 _, rate_value = textmessage.szMessage.split()
                 rate_value = int(rate_value)
                 if -100 <= rate_value <= 100:
-                    self.user_speech_settings.setdefault(user_id, {})["rate"] = rate_value
+                    self._set_speech_setting(
+                        user_id, ttstr(textmessage.szFromUsername),
+                        "rate", rate_value)
                     self.privateMessage(user_id, f"Kecepatan suara diatur ke {rate_value}.")
                 else:
                     self.privateMessage(user_id, "Nilai kecepatan tidak valid. Kecepatan harus antara -100 sampai 100.")
@@ -479,7 +510,9 @@ class TTUtilities(TeamTalk):
                 _, pitch_value = textmessage.szMessage.split()
                 pitch_value = int(pitch_value)
                 if -100 <= pitch_value <= 100:
-                    self.user_speech_settings.setdefault(user_id, {})["pitch"] = pitch_value
+                    self._set_speech_setting(
+                        user_id, ttstr(textmessage.szFromUsername),
+                        "pitch", pitch_value)
                     self.privateMessage(user_id, f"Nada suara diatur ke {pitch_value}.")
                 else:
                     self.privateMessage(user_id, "Nilai nada tidak valid. Nada harus antara -100 sampai 100.")
@@ -490,7 +523,9 @@ class TTUtilities(TeamTalk):
                 _, volume_value = textmessage.szMessage.split()
                 volume_value = float(volume_value)
                 if 0.1 <= volume_value <= 1.0:
-                    self.user_speech_settings.setdefault(user_id, {})["volume"] = volume_value
+                    self._set_speech_setting(
+                        user_id, ttstr(textmessage.szFromUsername),
+                        "volume", volume_value)
                     self.privateMessage(user_id, f"Volume suara diatur ke {volume_value}.")
                 else:
                     self.privateMessage(user_id, "Nilai volume tidak valid. Volume harus antara 0.1 sampai 1.0.")
@@ -499,7 +534,9 @@ class TTUtilities(TeamTalk):
         elif ttstr(textmessage.szMessage).startswith("/voice") and " " in ttstr(textmessage.szMessage):
             try:
                 _, voice_name = ttstr(textmessage.szMessage).split(" ", 1)
-                self.user_speech_settings.setdefault(user_id, {})["voice"] = voice_name
+                self._set_speech_setting(
+                    user_id, ttstr(textmessage.szFromUsername),
+                    "voice", voice_name)
                 self.privateMessage(user_id, f"Suara diatur ke {voice_name}.")
             except ValueError:
                 self.privateMessage(user_id, "Perintah tidak valid. Cara pakai: /voice <nama_suara>.")
@@ -1000,16 +1037,17 @@ class TTUtilities(TeamTalk):
         elif textmessage.szMessage==ttstr("/s"):
             self.handle_user_command(textmessage)
         elif textmessage.szMessage == ttstr("/ld"):
-            if user_id in self.user_speech_settings:
-                if self.user_speech_settings[user_id].get("lang_detection", False):
-                    self.user_speech_settings[user_id]["lang_detection"] = False
-                    self.privateMessage(user_id, "Deteksi bahasa sekarang MATI.")
-                else:
-                    self.user_speech_settings[user_id]["lang_detection"] = True
-                    self.privateMessage(user_id, "Deteksi bahasa sekarang NYALA.")
-            else:
-                self.user_speech_settings[user_id] = {"lang_detection": True}
-                self.privateMessage(user_id, "Deteksi bahasa sekarang NYALA.")
+            cur = self._speech_settings_for(
+                user_id, ttstr(textmessage.szFromUsername)).get(
+                    "lang_detection", False)
+            new = not cur
+            self._set_speech_setting(
+                user_id, ttstr(textmessage.szFromUsername),
+                "lang_detection", new)
+            self.privateMessage(
+                user_id,
+                "Deteksi bahasa sekarang MATI." if not new
+                else "Deteksi bahasa sekarang NYALA.")
         elif textmessage.szMessage.startswith(ttstr("/say")):
             if sender.nChannelID != self.getMyChannelID():
                 self.privateMessage(user_id, "Maaf, kamu tidak ada di channel yang sama")
@@ -1221,11 +1259,125 @@ class TTUtilities(TeamTalk):
                 timeout=30)
             if (result.returncode == 0 and os.path.exists(loud_path)
                     and os.path.getsize(loud_path) > 0):
+                print(f"[tts] perkeras ok: {path} -> {loud_path} "
+                      f"({os.path.getsize(loud_path)} byte, ffmpeg rc=0)")
                 return loud_path
-        except Exception:
-            pass
+            print(f"[tts] perkeras gagal: ffmpeg rc={result.returncode}, "
+                  f"hasil {'ada' if os.path.exists(loud_path) else 'tidak ada'} "
+                  f"({path}); pakai file asli")
+        except Exception as e:
+            print(f"[tts] perkeras gagal: exception {e} ({path}); pakai file asli")
+        print(f"[tts] perkeras gagal ({path}); pakai file asli tanpa dikeraskan")
         self.privateMessage(user_id, "Suara gagal dikeraskan, memakai suara biasa.")
         return path
+
+    def _tts_settings_path(self):
+        """Path file pengaturan TTS (tts_settings.json di root proyek,
+        di samping TTUtilities.py — ikut ke GitHub + image deploy)."""
+        return os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), _TTS_SETTINGS_FILE)
+
+    def _load_tts_settings(self):
+        """Muat pengaturan TTS dari tts_settings.json ke
+        _tts_settings_by_name (kunci username, tahan restart +
+        reconnect). Dipanggil sekali saat startup. Nilai divalidasi +
+        di-clamp ke rentang perintahnya; isi rusak -> mulai kosong
+        (bawaan Gadis, volume 1.0) supaya bot tetap jalan."""
+        self._tts_settings_by_name = {}
+        path = self._tts_settings_path()
+        try:
+            if not os.path.exists(path):
+                print("[tts-settings] tidak ada file, mulai kosong "
+                      "(bawaan Gadis, volume 1.0)")
+                return
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                print("[tts-settings] isi file bukan dict, mulai kosong")
+                return
+            for name, s in data.items():
+                if not isinstance(name, str) or not name \
+                        or not isinstance(s, dict):
+                    continue
+                clean = {}
+                if isinstance(s.get("voice"), str) and s["voice"]:
+                    clean["voice"] = s["voice"]
+                if "rate" in s:
+                    try:
+                        clean["rate"] = max(-100, min(100, int(s["rate"])))
+                    except (TypeError, ValueError):
+                        pass
+                if "pitch" in s:
+                    try:
+                        clean["pitch"] = max(-100, min(100, int(s["pitch"])))
+                    except (TypeError, ValueError):
+                        pass
+                if "volume" in s:
+                    try:
+                        clean["volume"] = max(0.1, min(1.0, float(s["volume"])))
+                    except (TypeError, ValueError):
+                        pass
+                if isinstance(s.get("lang_detection"), bool):
+                    clean["lang_detection"] = s["lang_detection"]
+                if clean:
+                    self._tts_settings_by_name[name] = clean
+            print(f"[tts-settings] dimuat: {len(self._tts_settings_by_name)} "
+                  f"pengguna dari {path}: "
+                  f"{json.dumps(self._tts_settings_by_name, ensure_ascii=False, sort_keys=True)}")
+        except (OSError, ValueError) as e:
+            print(f"[tts-settings] gagal dibaca ({e}); mulai kosong")
+            self._tts_settings_by_name = {}
+
+    def _save_tts_settings(self):
+        """Tulis _tts_settings_by_name ke tts_settings.json (atomik
+        .tmp + os.replace, pola sama seperti favorites.txt) + catat
+        isinya ke log supaya sebelum deploy bisa disinkronkan dari
+        log live bot (baris '[tts-settings] disimpan: {...}')."""
+        path = self._tts_settings_path()
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._tts_settings_by_name, f,
+                          ensure_ascii=False, indent=2, sort_keys=True)
+            os.replace(tmp, path)
+            print(f"[tts-settings] disimpan: "
+                  f"{json.dumps(self._tts_settings_by_name, ensure_ascii=False, sort_keys=True)}")
+        except OSError as e:
+            print(f"[tts-settings] gagal disimpan ({e})")
+
+    def _speech_settings_for(self, user_id, username=None):
+        """Pengaturan TTS efektif buat user_id: cache user_id dulu,
+        kalau kosong cari di penyimpanan username (tahan restart +
+        reconnect — user_id TeamTalk berubah tiap login), lalu salin
+        ke cache. Kembalikan {} kalau tidak ada di mana-mana (bawaan
+        Gadis, volume 1.0)."""
+        cached = self.user_speech_settings.get(user_id)
+        if cached:
+            return cached
+        name = username
+        if not name:
+            try:
+                u = self.getUser(user_id)
+                name = ttstr(u.szUsername) if u is not None else None
+            except Exception:
+                name = None
+        if name:
+            stored = self._tts_settings_by_name.get(name)
+            if stored:
+                self.user_speech_settings[user_id] = dict(stored)
+                return self.user_speech_settings[user_id]
+        return {}
+
+    def _set_speech_setting(self, user_id, username, key, value):
+        """Ubah satu pengaturan TTS: tulis ke cache user_id +
+        penyimpanan username, lalu simpan file (tahan restart dan —
+        sesudah disinkronkan ke repo sebelum deploy — tahan redeploy).
+        Dipakai semua perintah pengubah suara (/voice /rate /pitch
+        /volume /ld)."""
+        self.user_speech_settings.setdefault(user_id, {})[key] = value
+        if username:
+            self._tts_settings_by_name.setdefault(username, {})[key] = value
+            self._save_tts_settings()
 
     def _umumkan_lagu(self, nama, judul, user_id):
         """Umumkan lagu yang mau diputar pakai TTS (suara Gadis).
@@ -1240,24 +1392,42 @@ class TTUtilities(TeamTalk):
         _ANNOUNCE_REQUESTED. Hanya umumkan kalau user_id ada di
         channel bot (supaya tidak buang sintesis sia-sia); kalau
         tidak ada, diam saja.
+
+        KEMBALIAN (3 Des 2026): threading.Event yang disetel saat
+        pengumuman MULAI di-stream, atau None kalau tidak ada
+        pengumuman. _on_search_results menunggu event ini (maks
+        _TTS_ANNOUNCE_WAIT_SECS) supaya musik tidak menabrak
+        pengumuman yang kini mulai cepat (~4-6 dtk).
         """
         if not judul or not nama:
-            return
+            return None
         teks = random.choice(_ANNOUNCE_REQUESTED).format(
             nama=nama, judul=judul)
         try:
             if user_id != self.getMyUserID():
                 user = self.getUser(user_id)
                 if user is None or user.nChannelID != self.getMyChannelID():
-                    return
-        except Exception:
-            return
-        self.speak(teks, user_id)
+                    print(f"[tts] pengumuman dilewati: peminta (user={user_id}) "
+                          "tidak di channel bot")
+                    return None
+        except Exception as e:
+            print(f"[tts] pengumuman dilewati: gagal cek channel ({e})")
+            return None
+        print(f"[tts] pengumuman: {teks!r}")
+        ev = threading.Event()
+        self.speak(teks, user_id, started_event=ev)
+        return ev
 
-    def speak(self, text_to_speak, user_id, filename="speech.mp3"):
-        """Handles speech synthesis in a separate thread using asyncio.run()."""
+    def speak(self, text_to_speak, user_id, filename="speech.mp3",
+              started_event=None):
+        """Handles speech synthesis in a separate thread using asyncio.run().
+        started_event (threading.Event, opsional): disetel _speak saat
+        pengumuman/suara MULAI di-stream — dipakai _on_search_results
+        supaya musik menunggu pengumuman mulai dulu."""
+        print(f"[tts] speak: user={user_id} teks={text_to_speak[:60]!r}")
         def run_speech_synthesis():
-            asyncio.run(self._speak(text_to_speak, user_id, filename))
+            asyncio.run(self._speak(text_to_speak, user_id, filename,
+                                    started_event=started_event))
 
         if self.speech_thread is not None and self.speech_thread.is_alive():
             self.speech_thread.join()
@@ -1265,15 +1435,21 @@ class TTUtilities(TeamTalk):
         self.speech_thread = Thread(target=run_speech_synthesis)
         self.speech_thread.start()
 
-    async def _speak(self, text_to_speak, user_id, language="en-us", filename="speech.mp3"):
+    async def _speak(self, text_to_speak, user_id, language="en-us", filename="speech.mp3",
+                     started_event=None):
         """Asynchronous speech synthesis logic."""
         try:
-            user_settings = self.user_speech_settings.get(user_id, {})
+            user_settings = self._speech_settings_for(user_id)
             voice_name = user_settings.get("voice")
             rate = user_settings.get("rate", 0)
             pitch = user_settings.get("pitch", 0)
             volume = user_settings.get("volume", 1.0)
             lang_detection = user_settings.get("lang_detection", False)
+            print(f"[tts] _speak mulai: user={user_id} suara="
+                  f"{voice_name or _DEFAULT_TTS_VOICE} rate={rate} "
+                  f"pitch={pitch} volume={volume} "
+                  f"deteksi_bahasa={lang_detection} "
+                  f"teks={text_to_speak[:60]!r}")
 
             if lang_detection:
                 try:
@@ -1287,30 +1463,37 @@ class TTUtilities(TeamTalk):
                         tts = gTTS(text=text_to_speak, lang=detected_lang)
                         tts.save(os.path.join("files", filename))
                         self.privateMessage(user_id, f"Bahasa yang terdeteksi ({detected_lang}) tidak tersedia di Edge TTS, memakai gTTS.")
+                        print(f"[tts] deteksi bahasa: {detected_lang} tidak ada di Edge TTS, memakai gTTS")
                         path_suara = self._perkeras_file_tts(os.path.join("files", filename), user_id)
                         streamer = TeamTalk5.VideoCodec()
                         streamer.nCodec = 1
                         user = self.getUser(user_id)
                         channel_id = user.nChannelID
                         if channel_id == self.getMyChannelID():
+                            print(f"[tts] streaming ke channel: {path_suara}")
+                            if started_event is not None:
+                                started_event.set()
                             self.startStreamingMediaFileToChannel(ttstr(path_suara), streamer)
                         else:
+                            print(f"[tts] streaming dilewati: user tidak di channel bot "
+                                  f"(channel={channel_id})")
                             pass
                         return
 
                 except langdetect.lang_detect_exception.LangDetectException:
                     self.privateMessage(user_id, "Deteksi bahasa gagal. Memakai suara bawaan.")
 
-            if voice_name is None:
-                await self.speech_engine.set_voice("id-ID-GadisNeural")
-            else:
-                await self.speech_engine.set_voice(voice_name)
-            if rate != 0:
-                await self.speech_engine.set_rate(rate)
-            if pitch != 0:
-                await self.speech_engine.set_pitch(pitch)
-            if volume != 1.0:
-                await self.speech_engine.set_volume(volume)
+            # SELALU setel ulang keempatnya (3 Des 2026): speech_engine
+            # dipakai bersama semua pengguna; kalau cuma disetel saat
+            # beda dari bawaan, nilai dari sintesis pengguna lain
+            # (mis. volume 0.3) akan MENEMPEL dan membuat TTS pengguna
+            # bawaan ikut pelan/beda — salah satu tersangka kenapa
+            # /say tiba-tiba kecil padahal pengaturannya bawaan.
+            await self.speech_engine.set_voice(
+                voice_name or _DEFAULT_TTS_VOICE)
+            await self.speech_engine.set_rate(rate)
+            await self.speech_engine.set_pitch(pitch)
+            await self.speech_engine.set_volume(volume)
 
             # Sintesis utama via Edge TTS (suara Gadis). Kalau gagal
             # (mis. Microsoft menolak seperti 403 MSSpeech 2 Des 2026),
@@ -1318,10 +1501,16 @@ class TTUtilities(TeamTalk):
             # tanpa balasan seperti dulu.
             bytes_written = 0
             try:
+                print(f"[tts] sintesis Edge TTS mulai: "
+                      f"suara={voice_name or _DEFAULT_TTS_VOICE}")
                 bytes_written = await self.speech_engine.synthesize(text_to_speak, os.path.join("files", filename))
-            except Exception:
+                print(f"[tts] sintesis Edge TTS selesai: {bytes_written} "
+                      f"byte -> files/{filename}")
+            except Exception as e:
+                print(f"[tts] sintesis Edge TTS gagal ({e}); fallback gTTS")
                 bytes_written = 0
             if bytes_written <= 0:
+                print("[tts] Edge TTS tidak menghasilkan audio; fallback gTTS")
                 self.privateMessage(user_id, "Edge TTS gagal, memakai gTTS.")
                 try:
                     fallback_lang = "id"
@@ -1333,7 +1522,10 @@ class TTUtilities(TeamTalk):
                     tts = gTTS(text=text_to_speak, lang=fallback_lang)
                     tts.save(os.path.join("files", filename))
                     bytes_written = os.path.getsize(os.path.join("files", filename))
-                except Exception:
+                    print(f"[tts] sintesis gTTS selesai: {bytes_written} "
+                          f"byte (lang={fallback_lang}) -> files/{filename}")
+                except Exception as e:
+                    print(f"[tts] sintesis gTTS gagal juga ({e})")
                     self.privateMessage(user_id, "Maaf, suara gagal dibuat, coba lagi nanti.")
                     return
 
@@ -1342,15 +1534,27 @@ class TTUtilities(TeamTalk):
                 path_suara = self._perkeras_file_tts(os.path.join("files", filename), user_id)
                 streamer = TeamTalk5.VideoCodec()
                 streamer.nCodec = 1
-                user = self.getUser(user_id) 
+                user = self.getUser(user_id)
                 channel_id = user.nChannelID
                 if channel_id == self.getMyChannelID():
+                    print(f"[tts] streaming ke channel: {path_suara}")
+                    if started_event is not None:
+                        started_event.set()
                     self.startStreamingMediaFileToChannel(ttstr(path_suara), streamer)
                 else:
+                    print(f"[tts] streaming dilewati: user tidak di channel bot "
+                          f"(channel={channel_id})")
                     pass  # Handle cases where bot and user are not in the same channel
 
         except Exception as e:
+            print(f"[tts] _speak gagal: {e}")
             self.privateMessage(user_id, f"Maaf, terjadi kesalahan: {e}")
+        finally:
+            # Lepaskan penunggu pengumuman (mis. _on_search_results)
+            # dalam segala kondisi — gagal TTS tidak boleh menahan
+            # musik sampai timeout penuh.
+            if started_event is not None:
+                started_event.set()
 
     def list_voices_thread(self, textmessage: TextMessage):
         """Handles the /voices command in a separate thread to run asynchronously."""
@@ -2611,7 +2815,16 @@ class TTUtilities(TeamTalk):
             self.player.current_link=first_video_link
             self.enableVoiceTransmission(True)
             print(f"[search] play_stream mulai: {first_video_title}")
-            self._umumkan_lagu(ttstr(user.szNickname), first_video_title, textmessage.nFromUserID)
+            ann_event = self._umumkan_lagu(ttstr(user.szNickname), first_video_title, textmessage.nFromUserID)
+            if ann_event is not None:
+                # Tunggu pengumuman MULAI di-stream (bukan selesai)
+                # supaya tidak ketutup musik yang kini mulai cepat
+                # (~4-6 dtk); timeout supaya kalau TTS gagal, musik
+                # tetap jalan. Total mulai ~10 dtk, masih jauh lebih
+                # cepat dari 70 dtk dulu.
+                print(f"[tts] tunggu pengumuman mulai "
+                      f"(maks {_TTS_ANNOUNCE_WAIT_SECS} dtk)")
+                ann_event.wait(timeout=_TTS_ANNOUNCE_WAIT_SECS)
             self.player.play_stream(first_video_link, by_user=True)
             print(f"[search] play_stream kembali, kirim Memutar ke PM")
             # Autoplay: begitu lagu pertama mulai, langsung ambil
