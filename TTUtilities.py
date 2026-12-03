@@ -2942,9 +2942,14 @@ class TTUtilities(TeamTalk):
                             self.player.current_link = next_video_link
                             self.player.stop_for_replace()
                             self.enableVoiceTransmission(True)
-                            self.player.play_stream(next_video_link, by_user=True)
+                            # "Memutar" dikirim SEBELUM play_stream (bukan
+                            # sesudah): judul sudah diketahui di sini, dan
+                            # play_stream bisa makan 24 detik sebelum
+                            # kembali — kalau dikirim sesudah, PM "Memutar"
+                            # telat, lagunya sudah bunyi duluan.
                             self.privateMessage(textmessage.nFromUserID, f"Memutar: {next_video_title} \U0001f3b5")
                             self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {next_video_title} \U0001f3b5"))
+                            self.player.play_stream(next_video_link, by_user=True)
                         finally:
                             self.loading_new_track = False
                         self._prefetch_upcoming()
@@ -2986,9 +2991,12 @@ class TTUtilities(TeamTalk):
                             self.player.current_link = previous_video_link
                             self.player.stop_for_replace()
                             self.enableVoiceTransmission(True)
-                            self.player.play_stream(previous_video_link, by_user=True)
+                            # "Memutar" dikirim SEBELUM play_stream (sama
+                            # kayak /n): judul sudah diketahui, play_stream
+                            # bisa lama sebelum kembali.
                             self.privateMessage(textmessage.nFromUserID, f"Memutar: {previous_video_title} \U0001f3b5")
                             self.doChangeStatus(ttstr(self.bot_config['gender']), ttstr(f"Memutar: {previous_video_title} \U0001f3b5"))
+                            self.player.play_stream(previous_video_link, by_user=True)
                         finally:
                             self.loading_new_track = False
                         self._prefetch_upcoming()
