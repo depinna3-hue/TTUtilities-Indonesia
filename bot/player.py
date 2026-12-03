@@ -4990,9 +4990,11 @@ class Player(mpv.MPV):
         # yang datang selama unduhan tidak boleh memicu fallback
         # bersarang (unduh ulang lagu yang sama).
         self._download_fallback_tried = True
-        # P2: beri tahu peminta musik sekali (PM) bahwa lagu ini
-        # gagal dimuat langsung dan sedang diunduh dulu — supaya
-        # dia tahu bot sedang bekerja, bukan mati.
+        # P2: beri tahu status fallback_download lewat status_callback
+        # (sekali per lagu). CATATAN 3 Des 2026: _on_player_status
+        # TIDAK lagi mengirim PM untuk status ini (aturan Emon: PM
+        # pribadi CUMA saat memutar 'Lagi muter') — callback dipanggil
+        # tapi tidak menghasilkan PM.
         self._notify_status("fallback_download")
         try:
             # Jalur utama (3 Des 2026): unduh dari URL stream (Deno)
