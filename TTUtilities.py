@@ -812,9 +812,10 @@ class TTUtilities(TeamTalk):
         return chunks
 
     def _send_help(self, user_id):
-        """Kirim daftar perintah ke PM pengguna. Dipakai /help di channel
-        maupun di PM — bantuan SELALU lewat PM supaya channel tidak
-        kebanjiran pesan.
+        """Kirim daftar perintah ke PM pengguna (untuk /help di PM).
+        Bantuan SELALU lewat PM supaya channel tidak kebanjiran pesan.
+        /help di channel SENGAJA tidak ditangani (perintah Emon 3 Des
+        2026: yang di channel biarkan saja, jangan diapa-apain).
         Isi digabung jadi satu teks lalu dipotong per 500 karakter
         (split_long_message) supaya tidak mengirim ~50 PM beruntun:
         kiriman beruntun sebanyak itu rawan kena batas banjir TeamTalk
@@ -1201,11 +1202,6 @@ class TTUtilities(TeamTalk):
             self.handle_recent_history(textmessage)
         elif textmessage.szMessage.startswith(ttstr("/r ")):
             self.handle_play_from_history(textmessage)
-        elif textmessage.szMessage.startswith(ttstr("/help")) and textmessage.nMsgType != TextMsgType.MSGTYPE_USER:
-            # /help di channel: bantuan dikirim ke PM peminta (sama seperti
-            # /help di PM). Syarat != MSGTYPE_USER supaya /help di PM tidak
-            # terkirim dua kali (PM ditangani blok MSGTYPE_USER di bawah).
-            self._send_help(textmessage.nFromUserID)
         if textmessage.nMsgType==TextMsgType.MSGTYPE_USER:
             user_id = textmessage.nFromUserID
             if textmessage.szMessage.startswith(ttstr("/help")):
