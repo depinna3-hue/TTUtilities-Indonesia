@@ -3056,6 +3056,10 @@ class Player(mpv.MPV):
         self._play_attempted_link = None
         self._expect_idle_from_stop = False
         self._expect_idle_from_stop_at = 0.0
+        # P3 (3 Des 2026): timer tunda observe idle-active (lihat
+        # _schedule_idle_observe) — observe langsung sesudah mpv.play()
+        # memicu event awal palsu saat file masih dimuat.
+        self._idle_observe_timer = None
         self.search_results = {}
         self.current_search_index = 0
         # Daftar pencarian PER PENGGUNA: username -> {"results": [...],
@@ -4720,6 +4724,48 @@ class Player(mpv.MPV):
         except Exception:
             pass
 
+    def _schedule_idle_observe(self, link):
+        """Jadwalkan observe idle-active 2 detik sesudah lagu mulai.
+        AKAR 'sepotong-sepotong' (3 Des 2026): mpv_observe_property
+        langsung mengirim nilai idle-active SAAT INI sebagai event.
+        play_stream dulu observe LANGSUNG sesudah mpv.play() — saat
+        itu file baru masih dimuat, mpv masih idle (True), jadi handler
+        mengira lagu gagal dimuat 0,1 detik sesudah mulai (fallback
+        palsu -> lagu loncat; terbukti di log: 'Terbaik Selamanya' dan
+        'Pilu Terbalut Rindu' berhenti 0,1 detik). Dengan tunda 2 detik:
+        file yang berhasil dimuat sudah bunyi (idle False, event awal
+        tidak berbahaya); file yang gagal tetap idle (True) dan
+        fallback jalan seperti seharusnya. Timer lama dibatalkan kalau
+        lagu sudah diganti/dihentikan sebelum waktunya."""
+        try:
+            _old = getattr(self, "_idle_observe_timer", None)
+            if _old is not None:
+                try:
+                    _old.cancel()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        def _do_observe():
+            # Cuma observe kalau lagu ini masih yang diputar dan bot
+            # masih bunyi; kalau sudah diganti/dihentikan, diam saja.
+            if getattr(self, "current_link", None) != link:
+                return
+            if not getattr(self, "is_playing", False):
+                return
+            try:
+                print(f"[player] observe idle-active mulai")
+                self.observe_property('idle-active', self._on_idle_active)
+                print(f"[player] observe idle-active selesai")
+            except Exception as e:
+                print(f"[player] observe idle-active gagal ({e})")
+
+        _t = threading.Timer(2.0, _do_observe)
+        _t.daemon = True
+        self._idle_observe_timer = _t
+        _t.start()
+
     def play_stream(self, link, by_user=False, is_radio=False, is_video=False):
         """Plays the audio stream using yt_dlp. by_user=True kalau lagu
         ini dipilih langsung oleh pengguna (/p, /u, N, B, riwayat) —
@@ -4947,9 +4993,10 @@ class Player(mpv.MPV):
                 except (AttributeError, TypeError, IndexError):
                     pass
                 self.add_to_recent_history(self._media_title, link)
-            print(f"[player] observe idle-active mulai")
-            self.observe_property('idle-active', self._on_idle_active)
-            print(f"[player] observe idle-active selesai")
+            # P3 (3 Des 2026): observe idle-active DITUNDA 2 detik
+            # (lihat _schedule_idle_observe) — observe langsung sesudah
+            # mpv.play() memicu event awal palsu saat file masih dimuat.
+            self._schedule_idle_observe(link)
             print(f"[player] play_stream selesai: {self._media_title}")
             # Kembalikan True kalau stream berhasil dimulai (2 Des 2026,
             # pisah tegas): pemanggil video (_play_video_index) memakai
