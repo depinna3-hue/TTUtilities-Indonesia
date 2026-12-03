@@ -3,6 +3,7 @@ import json
 import math
 import mpv
 import os
+import queue
 import random
 import re
 import requests
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from bot.config_handler import ConfigHandler
 import yt_dlp
 
@@ -1995,11 +1997,199 @@ _DENO_HELPER = os.path.join(
 _DENO_TIMEOUT = 120  # detik; jangan sampai hang
 
 
+# Daemon Deno persisten (3 Des 2026 — Emon: "bebas yang penting dia
+# cepat"). Spawn `deno run` baru + bootstrap sesi youtubei.js tiap lagu
+# makan ~10-16 detik; daemon (yt-daemon.mjs, turunan bot Rust) membuat
+# sesi SEKALI lalu dipakai ulang (~1-2 detik per lagu). Protokol: satu
+# baris JSON {"id":N,"cmd":"stream","args":[vid]} ke stdin daemon, satu
+# baris JSON {"id":N,"ok":...} kembali ke stdout. Satu daemon global
+# buat semua thread (warm/play/prefetch) — permintaan diserialkan lewat
+# lock (daemon memproses berurutan). Daemon mati/timeout -> spawn ulang
+# sekali; masih gagal -> pemanggil fallback ke one-shot.
+_DENO_DAEMON_HELPER = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "yt-helper-deno", "yt-daemon.mjs")
+
+
+class _DenoDaemon:
+    """Klien daemon Deno persisten (yt-daemon.mjs). Dipakai lewat
+    _deno_stream_url (yang fallback ke one-shot kalau daemon gagal).
+    Generasi (_gen) membedakan jawaban daemon lama yang sudah mati dari
+    daemon baru — thread pembaca daemon lama bisa mengirim sentinel
+    sesudah daemon baru dinyalakan, dan itu harus diabaikan."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc = None
+        self._gen = 0
+        self._next_id = 1
+        self._resp_queue = queue.Queue()
+
+    def _spawn(self):
+        """Nyalakan proses daemon + thread pembaca stdout. Raise kalau
+        deno/helper tidak ada atau proses tidak bisa dinyalakan.
+        stderr DIWARISKAN (bukan pipe) supaya log daemon masuk ke log
+        bot (Railway) dan pipenya tidak pernah penuh-macet."""
+        if not os.path.exists(_DENO_DAEMON_HELPER):
+            raise RuntimeError("helper daemon tidak ada")
+        proc = subprocess.Popen(
+            [_DENO_BIN, "run", "--allow-all", _DENO_DAEMON_HELPER,
+             "--cookies", _COOKIES_PATH],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=None, text=True, bufsize=1)
+        self._proc = proc
+        self._gen += 1
+        threading.Thread(target=self._reader, args=(proc, self._gen),
+                         daemon=True).start()
+
+    def _reader(self, proc, gen):
+        """Thread latar: baca baris JSON jawaban dari stdout daemon,
+        masukkan (generasi, dict) ke antrean. EOF (daemon mati) ->
+        (generasi, None) sebagai sentinel."""
+        try:
+            for line in proc.stdout:
+                line = (line or "").strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(data, dict) and "id" in data:
+                    self._resp_queue.put((gen, data))
+        except Exception:
+            pass
+        finally:
+            self._resp_queue.put((gen, None))
+
+    def _kill(self):
+        """Matikan daemon (kalau masih jalan) + buang handle. Dipanggil
+        sambil memegang lock."""
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+    def _ensure_proc(self):
+        """Pastikan daemon jalan; spawn baru kalau belum ada / sudah mati."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            return
+        if proc is not None:
+            self._kill()
+        self._spawn()
+
+    def _call_once(self, cmd, args, timeout):
+        """Satu percobaan panggil daemon: tulis permintaan JSON, tunggu
+        jawaban dengan id yang sama (timeout detik). Kembalikan dict
+        jawaban (tanpa 'id'). Raise RuntimeError kalau daemon mati /
+        timeout / tulis gagal (daemon sudah dibunuh)."""
+        with self._lock:
+            self._ensure_proc()
+            # Buang sisa antrean dari percobaan lama (jawaban basi /
+            # sentinel daemon lama) sebelum mengirim permintaan baru.
+            while True:
+                try:
+                    self._resp_queue.get_nowait()
+                except queue.Empty:
+                    break
+            gen = self._gen
+            req_id = self._next_id
+            self._next_id += 1
+            req = json.dumps({"id": req_id, "cmd": cmd, "args": args})
+            try:
+                self._proc.stdin.write(req + "\n")
+                self._proc.stdin.flush()
+            except Exception as e:
+                self._kill()
+                raise RuntimeError(f"gagal tulis ke daemon ({e})")
+            deadline = time.time() + timeout
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    self._kill()
+                    raise RuntimeError("daemon timeout")
+                try:
+                    got_gen, resp = self._resp_queue.get(
+                        timeout=min(remaining, 1.0))
+                except queue.Empty:
+                    # Cek berkala: daemon mati tapi sentinel-nya hilang
+                    # (mis. termakan drain di atas) -> jangan tunggu
+                    # sampai timeout penuh baru sadar.
+                    if self._proc is None or self._proc.poll() is not None:
+                        self._kill()
+                        raise RuntimeError("daemon mati")
+                    continue
+                if got_gen != gen:
+                    continue  # jawaban/sentinel daemon lama — abaikan
+                if resp is None:
+                    self._kill()
+                    raise RuntimeError("daemon mati")
+                if resp.get("id") != req_id:
+                    continue
+                resp = dict(resp)
+                resp.pop("id", None)
+                return resp
+
+    def call(self, cmd, args, timeout=_DENO_TIMEOUT):
+        """Panggil daemon (sekali coba; kalau gagal karena daemon
+        mati/timeout, spawn daemon baru lalu coba lagi sekali).
+        Perintah stream idempotent (hanya baca), jadi coba ulang aman.
+        Raise RuntimeError kalau dua-duanya gagal."""
+        last_err = None
+        for _ in range(2):
+            try:
+                return self._call_once(cmd, args, timeout)
+            except RuntimeError as e:
+                last_err = e
+                continue
+        raise last_err if last_err is not None else RuntimeError(
+            "daemon gagal")
+
+    def stop(self):
+        """Matikan daemon (kalau jalan). Dipanggil saat bot berhenti;
+        daemon juga keluar sendiri kalau stdin-nya ditutup."""
+        with self._lock:
+            self._kill()
+
+
+_DENO_DAEMON = _DenoDaemon()
+
+
 def _deno_stream_url(video_id):
     """Ambil URL stream lewat helper Deno youtubei.js. Kembalikan dict
     {url, title, artist, duration} atau None kalau gagal. Tidak pernah
-    raise."""
-    if not video_id or not os.path.exists(_DENO_HELPER):
+    raise. Jalur utama: daemon Deno persisten (3 Des 2026) — sesi
+    dibuat sekali, dipakai ulang (~1-2 detik); daemon-nya sendiri
+    bermasalah -> one-shot `deno run yt.mjs` seperti semula; daemon
+    menjawab ok:false (video tidak tersedia) -> langsung None, tidak
+    buang waktu coba one-shot yang akan gagal sama. Gagal dua-duanya
+    -> None (pemanggil fallback ke yt-dlp)."""
+    if not video_id:
+        return None
+    # Daemon dulu (cepat).
+    try:
+        data = _DENO_DAEMON.call("stream", [video_id])
+    except Exception as e:
+        print(f"[deno] daemon stream {video_id} gagal ({e}); fallback one-shot")
+        data = None
+    if isinstance(data, dict):
+        if data.get("ok") and data.get("url"):
+            return {"url": data["url"], "title": data.get("title") or "",
+                    "artist": data.get("artist") or "",
+                    "duration": data.get("duration_secs")}
+        print(f"[deno] daemon stream {video_id} gagal: "
+              f"{data.get('error', '?')}")
+        return None
+    # One-shot (jalur lama) — cuma kalau daemon-nya sendiri bermasalah.
+    if not os.path.exists(_DENO_HELPER):
         return None
     try:
         proc = subprocess.run(
@@ -2247,6 +2437,388 @@ def download_stream_file(url, dest, cookies_path=None, stopped=None):
             print(f"[download] unduh dengan cookies gagal ({e}); "
                   "coba tanpa cookies")
     return _download_range(url, dest, None, stopped)
+
+
+# Pemutaran progresif (3 Des 2026 — Emon: "bebas yang penting dia
+# cepat"). AKAR LAMBAT: play_stream mengunduh SELURUH file secara
+# sinkron baru memutar — lagu 5 menit cuma ~2 detik, tapi video 2 jam
+# 41 menit = 156 MB = ~59 detik, ditambah ekstrak Deno one-shot
+# ~10-16 detik. Solusi: mulai mpv sesudah chunk pertama (8 MB ≈ 8,5
+# menit audio) keunduh; sisa file diunduh di thread latar. Unduh
+# ~2,5 MB/dtk vs konsumsi putar ~16 KB/dtk (unduh ~150x lebih cepat),
+# jadi mpv tidak akan menyusul ujung unduhan.
+#
+# KENAPA LEWAT SERVER HTTP LOKAL (bukan file yang tumbuh langsung):
+# mpv membuka file lokal lalu demuxer-nya berhenti saat mencapai EOF
+# yang terlihat saat itu — file yang tumbuh TIDAK dijamin dibaca terus
+# (perilaku ini tidak bisa diverifikasi dari VM, tanpa binary mpv).
+# Server HTTP lokal (127.0.0.1, port acak) menyajikan file yang tumbuh
+# sebagai STREAM: kalau byte yang diminta mpv belum keunduh, server
+# MENUNGGU (bukan EOF) sampai datanya ada. mpv melihat stream HTTP
+# biasa — perilaku ini pasti. Mendukung Range (seek +/- Emon) + HEAD.
+# Kalau server/progresif gagal apa pun, play_stream jatuh ke unduh
+# penuh (kode lama) lalu stream langsung — bot tetap bunyi.
+
+class _ProgressiveDownload:
+    """Unduh file audio di thread latar + sajikan lewat server HTTP
+    lokal selagi tumbuh. Satu objek per lagu; dihentikan lewat stop()
+    saat lagu diganti/dihentikan (thread + server dimatikan, file
+    setengah unduh dihapus)."""
+
+    def __init__(self, url, dest, cookies_path=None):
+        self.url = url
+        self.dest = dest
+        self.cookies_path = cookies_path
+        self._cond = threading.Condition()
+        self._downloaded = 0
+        self._total = None
+        self._done = False
+        self._error = None
+        self._stopped = threading.Event()
+        self._server = _GrowingFileServer(self)
+        self._server_thread = threading.Thread(
+            target=self._server.serve_forever, daemon=True)
+        self._server_thread.start()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    @property
+    def http_url(self):
+        """URL yang diputar mpv, mis. http://127.0.0.1:PORT/nama.m4a."""
+        return self._server.url
+
+    @property
+    def downloaded(self):
+        with self._cond:
+            return self._downloaded
+
+    @property
+    def total(self):
+        with self._cond:
+            return self._total
+
+    def _set_error(self, err):
+        with self._cond:
+            self._error = err
+            self._cond.notify_all()
+
+    def _set_done(self):
+        with self._cond:
+            self._done = True
+            self._cond.notify_all()
+
+    def wait_first_chunk(self, timeout=60):
+        """Tunggu sampai chunk pertama (8 MB) keunduh ATAU unduhan
+        selesai (file < 8 MB) ATAU gagal. True kalau ada data yang
+        bisa diputar; False kalau gagal/timeout (pemanggil fallback
+        ke unduh penuh)."""
+        deadline = time.time() + timeout
+        with self._cond:
+            while True:
+                if self._error is not None:
+                    return False
+                if self._done:
+                    return self._downloaded > 0
+                if self._downloaded >= _DOWNLOAD_CHUNK_BYTES:
+                    return True
+                if (self._total is not None
+                        and self._downloaded >= self._total):
+                    return self._downloaded > 0
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=min(remaining, 1.0))
+
+    def wait_for_total(self, timeout=60):
+        """Tunggu sampai total ukuran diketahui (chunk pertama selesai)
+        ATAU unduhan selesai/gagal. True kalau total diketahui."""
+        deadline = time.time() + timeout
+        with self._cond:
+            while True:
+                if self._total is not None:
+                    return True
+                if self._error is not None or self._done:
+                    return self._total is not None
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=min(remaining, 1.0))
+
+    def wait_for(self, pos, timeout=60):
+        """Tunggu sampai byte ke-`pos` tersedia (downloaded > pos)
+        ATAU unduhan selesai/gagal. Dipakai server HTTP: byte yang
+        diminta mpv ditunggu, bukan dijawab EOF. True kalau byte itu
+        tersedia."""
+        deadline = time.time() + timeout
+        with self._cond:
+            while True:
+                if self._downloaded > pos:
+                    return True
+                if self._done:
+                    return self._downloaded > pos
+                if self._error is not None:
+                    return False
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=min(remaining, 1.0))
+
+    def _download_attempt(self, cookie_header):
+        """Satu percobaan unduh Range LANGSUNG ke self.dest (tanpa
+        .tmp+rename — file harus bisa dibaca server selagi tumbuh).
+        Memberi tahu condition sesudah tiap chunk. Raise kalau gagal.
+        Mirip _download_range (chunk 8 MB, retry transient 3x, error
+        HTTP gagal cepat), tapi menulis ke dest final."""
+        with open(self.dest, "wb"):
+            pass
+        with self._cond:
+            self._downloaded = 0
+            self._total = None
+            self._cond.notify_all()
+        session = requests.Session()
+        session.headers.update({"User-Agent": _DOWNLOAD_UA})
+        downloaded = 0
+        total = None
+        try:
+            while True:
+                if self._stopped.is_set():
+                    raise RuntimeError("unduh dibatalkan")
+                if total is not None and downloaded >= total:
+                    break
+                if total is None:
+                    end = downloaded + _DOWNLOAD_CHUNK_BYTES - 1
+                else:
+                    end = min(downloaded + _DOWNLOAD_CHUNK_BYTES - 1,
+                              total - 1)
+                last_err = ""
+                done = None
+                for _ in range(_DOWNLOAD_CHUNK_RETRIES):
+                    if self._stopped.is_set():
+                        raise RuntimeError("unduh dibatalkan")
+                    try:
+                        done = _download_chunk(session, self.url,
+                                               cookie_header, downloaded,
+                                               end, self.dest)
+                        break
+                    except Exception as e:
+                        msg = str(e)
+                        if ": HTTP " in msg:
+                            raise
+                        last_err = msg
+                        try:
+                            with open(self.dest, "r+b") as f:
+                                f.truncate(downloaded)
+                        except OSError:
+                            pass
+                if done is None:
+                    raise RuntimeError(
+                        f"chunk {downloaded}-{end} gagal: {last_err}")
+                written, chunk_total = done
+                downloaded += written
+                if chunk_total is None:
+                    # 200: server mengabaikan Range, file penuh diterima.
+                    total = downloaded
+                    break
+                total = chunk_total
+                with self._cond:
+                    self._downloaded = downloaded
+                    self._total = total
+                    self._cond.notify_all()
+            if total is not None:
+                got = os.path.getsize(self.dest) if os.path.exists(
+                    self.dest) else 0
+                if got != total:
+                    raise RuntimeError(f"ukuran file {got} != {total}")
+            with self._cond:
+                self._downloaded = downloaded
+                self._total = total
+                self._cond.notify_all()
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def _run(self):
+        """Thread unduhan: coba DENGAN cookies dulu; gagal di chunk
+        pertama karena HTTP -> coba TANPA cookies dari nol. Gagal di
+        tengah jalan (sesudah chunk pertama) tidak diulang dari awal —
+        file setengah jalan tetap bisa diputar sampai batasnya, lalu
+        mpv berhenti (idle fallback yang menangani)."""
+        cookie_header = None
+        if self.cookies_path:
+            cookie_header = _build_cookie_header(
+                _parse_netscape_cookies(self.cookies_path))
+        attempts = [cookie_header] if cookie_header else []
+        attempts.append(None)
+        for attempt_no, ch in enumerate(attempts):
+            if self._stopped.is_set():
+                self._set_error(RuntimeError("unduh dibatalkan"))
+                return
+            try:
+                self._download_attempt(ch)
+                self._set_done()
+                print(f"[progresif] unduh selesai: {self.dest} "
+                      f"({self._downloaded} byte)")
+                return
+            except Exception as e:
+                if (self._downloaded == 0 and attempt_no == 0
+                        and ch is not None):
+                    print(f"[progresif] unduh dengan cookies gagal ({e}); "
+                          "coba tanpa cookies")
+                    continue
+                print(f"[progresif] unduh gagal ({e})")
+                self._set_error(e)
+                return
+        self._set_error(RuntimeError("unduh dibatalkan"))
+
+    def stop(self):
+        """Hentikan unduhan + server HTTP lokal. Dipanggil saat lagu
+        diganti/dihentikan. Tidak raise. File setengah unduh dihapus
+        (pemanggil mengunduh ulang kalau perlu)."""
+        self._stopped.set()
+        try:
+            if self._server is not None:
+                self._server.shutdown()
+                self._server.server_close()
+        except Exception:
+            pass
+        try:
+            self._thread.join(timeout=2.0)
+        except Exception:
+            pass
+        with self._cond:
+            self._cond.notify_all()
+        try:
+            if os.path.exists(self.dest):
+                os.remove(self.dest)
+        except OSError:
+            pass
+
+
+class _GrowingFileRequestHandler(BaseHTTPRequestHandler):
+    """Handler server HTTP lokal buat file yang tumbuh (pemutaran
+    progresif). Hanya melayani SATU path yang terdaftar di server.
+    Mendukung Range (seek mpv) + HEAD. Byte yang diminta tapi belum
+    keunduh DITUNGGU (bukan EOF) sampai datanya ada / unduhan selesai
+    / gagal. HTTP/1.0 (tutup tiap request) — mpv membuka koneksi baru
+    per Range, sederhana dan kokoh."""
+
+    def log_message(self, *args):
+        pass  # jangan spam log bot
+
+    def _serve_headers(self, status, total, start, end):
+        self.send_response(status)
+        self.send_header("Content-Type", "audio/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range",
+                             f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(end - start + 1))
+        else:
+            self.send_header("Content-Length", str(total))
+        self.end_headers()
+
+    def _stream_range(self, start, end):
+        """Kirim byte start..end dari file yang tumbuh. Tunggu tiap
+        blok sampai tersedia. False kalau unduhan gagal / timeout
+        (pemanggil menutup koneksi — mpv lalu error dan idle
+        fallback yang menangani)."""
+        prog = self.server.prog
+        pos = start
+        while pos <= end:
+            if not prog.wait_for(pos, timeout=60):
+                return False
+            avail = min(prog.downloaded, end + 1) - pos
+            if avail <= 0:
+                return False
+            n = min(avail, 65536)
+            try:
+                with open(prog.dest, "rb") as f:
+                    f.seek(pos)
+                    data = f.read(n)
+            except OSError:
+                return False
+            if not data:
+                return False
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                return False
+            pos += len(data)
+        return True
+
+    def _parse_range(self, total):
+        """Parse header Range -> (start, end, is_range) atau None kalau
+        tidak valid. Dukung 'bytes=start-' dan 'bytes=start-end' dan
+        'bytes=-suffix'. Di luar total -> (None, None, True) = 416."""
+        raw = (self.headers.get("Range") or "").strip()
+        if not raw:
+            return 0, total - 1, False
+        m = re.match(r"bytes=(\d*)-(\d*)$", raw)
+        if not m:
+            return None
+        s, e = m.group(1), m.group(2)
+        if s == "" and e == "":
+            return None
+        if s == "":
+            start = max(0, total - int(e))
+            return start, total - 1, True
+        start = int(s)
+        end = int(e) if e != "" else total - 1
+        if start >= total or end < start:
+            return None, None, True
+        return start, min(end, total - 1), True
+
+    def do_GET(self):
+        prog = self.server.prog
+        if self.path != self.server.path:
+            self.send_error(404)
+            return
+        if not prog.wait_for_total(timeout=60):
+            self.send_error(502, "unduhan gagal")
+            return
+        total = prog.total
+        parsed = self._parse_range(total)
+        if parsed is None:
+            self.send_error(416, "Range tidak didukung")
+            return
+        start, end, is_range = parsed
+        if start is None:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{total}")
+            self.end_headers()
+            return
+        self._serve_headers(206 if is_range else 200, total, start, end)
+        self._stream_range(start, end)
+
+    def do_HEAD(self):
+        prog = self.server.prog
+        if self.path != self.server.path:
+            self.send_error(404)
+            return
+        if not prog.wait_for_total(timeout=60):
+            self.send_error(502, "unduhan gagal")
+            return
+        total = prog.total
+        self._serve_headers(200, total, 0, total - 1)
+
+
+class _GrowingFileServer(ThreadingHTTPServer):
+    """Server HTTP lokal (127.0.0.1, port acak) yang menyajikan satu
+    file yang sedang tumbuh dari _ProgressiveDownload."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, prog):
+        self.prog = prog
+        self.path = "/" + os.path.basename(prog.dest)
+        super().__init__(("127.0.0.1", 0), _GrowingFileRequestHandler)
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_address[1]}{self.path}"
 
 
 def _read_visitor_data_from_cookies():
@@ -2586,6 +3158,10 @@ class Player(mpv.MPV):
             **_YDL_COOKIES,
         })
         self._downloaded_file = None
+        # Pemutaran progresif (3 Des 2026): unduhan + server HTTP
+        # lokal lagu yang sedang diputar; None kalau lagu ini diputar
+        # dari file prefetch / unduhan penuh / stream langsung.
+        self._progressive = None
         # Perbaikan kecepatan: cache URL stream (fix 3) + prefetch lagu
         # berikutnya (fix 2). _stream_url_cache: video_id -> {"info":
         # {...}, "expires": ts} (URL berlaku 6 jam). _prefetched:
@@ -4035,6 +4611,31 @@ class Player(mpv.MPV):
         with self._prefetch_lock:
             self._prefetched.clear()
 
+    def _stop_progressive(self):
+        """Hentikan unduhan progresif + server HTTP lokal lagu yang
+        sedang diputar (kalau ada). Dipanggil sebelum file lagunya
+        dihapus / lagu diganti / bot berhenti. Tidak raise."""
+        prog = getattr(self, "_progressive", None)
+        self._progressive = None
+        if prog is not None:
+            try:
+                prog.stop()
+            except Exception as e:
+                print(f"[player] stop progresif gagal ({e})")
+
+    def stop(self):
+        """Berhenti total (/s, radio macet, daftar habis): hentikan
+        juga unduhan progresif yang sedang jalan + tandai
+        is_playing=False. Perbaikan watchdog false positive (3 Des
+        2026): stop() bawaan mpv.MPV tidak menyentuh is_playing
+        (atribut kustom Player), jadi watchdog mengira lagu masih
+        macet sesudah pengguna pencet /s dan bunyi 'skip' sendiri.
+        play_stream menyetel is_playing=True lagi saat lagu baru
+        mulai, jadi stop_for_replace (/n, /b, autoplay) tetap aman."""
+        self._stop_progressive()
+        self.is_playing = False
+        super().stop()
+
     def stop_for_replace(self):
         """Berhenti untuk DIGANTI lagu lain (/n, /b, autoplay,
         watchdog, ulang) — BUKAN berhenti total (/s). Menandai bahwa
@@ -4150,6 +4751,11 @@ class Player(mpv.MPV):
                         _dest = (f"/tmp/ttutils-audio-{_vid}.{_ext}" if _vid
                                  else "/tmp/ttutils-audio.m4a")
                         try:
+                            # Hentikan unduhan progresif lagu sebelumnya
+                            # (thread + server HTTP lokal) SEBELUM
+                            # file-nya dihapus — kalau tidak, thread
+                            # menulis ke file yang sudah tidak ada.
+                            self._stop_progressive()
                             # Hapus file lagu sebelumnya (unduh-dulu)
                             # supaya /tmp tidak penuh; juga hapus dest
                             # lama supaya tidak dikira hasil unduhan baru.
@@ -4164,12 +4770,37 @@ class Player(mpv.MPV):
                                     os.remove(_dest)
                                 except OSError:
                                     pass
-                            download_stream_file(direct_link, _dest, _COOKIES_PATH)
-                            print(f"[player] memutar file lokal (unduh-dulu): {_dest}")
-                            self._downloaded_file = _dest
-                            direct_link = _dest
-                            info = dict(info)
-                            info["protocol"] = "file"
+                            # PROGRESIF (3 Des 2026): mulai mpv sesudah
+                            # chunk pertama (8 MB) keunduh, sisa file
+                            # diunduh di latar dan disajikan lewat
+                            # server HTTP lokal (mpv melihat stream,
+                            # bukan file yang tumbuh). Gagal -> unduh
+                            # penuh (kode lama) -> stream langsung.
+                            _played = False
+                            try:
+                                _prog = _ProgressiveDownload(
+                                    direct_link, _dest, _COOKIES_PATH)
+                                if _prog.wait_first_chunk(timeout=60):
+                                    print(f"[player] memutar progresif: {_prog.http_url} (chunk pertama {_prog.downloaded} byte dari {_prog.total or '?'})")
+                                    self._progressive = _prog
+                                    self._downloaded_file = _dest
+                                    direct_link = _prog.http_url
+                                    info = dict(info)
+                                    info["protocol"] = "http"
+                                    _played = True
+                                else:
+                                    _prog.stop()
+                                    raise RuntimeError(
+                                        "chunk pertama tidak siap")
+                            except Exception as e:
+                                print(f"[player] progresif gagal ({e}); unduh penuh")
+                            if not _played:
+                                download_stream_file(direct_link, _dest, _COOKIES_PATH)
+                                print(f"[player] memutar file lokal (unduh-dulu): {_dest}")
+                                self._downloaded_file = _dest
+                                direct_link = _dest
+                                info = dict(info)
+                                info["protocol"] = "file"
                         except Exception as e:
                             print(f"[player] unduh-dulu gagal ({e}); stream langsung")
                 finally:
@@ -4276,6 +4907,9 @@ class Player(mpv.MPV):
         berujung — mengunduhnya memenuhi /tmp sampai bot mati."""
         if getattr(self, "_current_is_radio", False) or _is_direct_audio_link(link):
             raise RuntimeError("stream radio langsung tidak bisa diunduh")
+        # Hentikan unduhan progresif yang sedang jalan (kalau ada)
+        # sebelum file-nya dihapus / diunduh ulang penuh.
+        self._stop_progressive()
         # Hapus file unduhan lagu sebelumnya supaya /tmp tidak penuh.
         if self._downloaded_file and os.path.exists(self._downloaded_file):
             try:
@@ -4358,6 +4992,20 @@ class Player(mpv.MPV):
 
     def _on_idle_active(self, name, value):
         """Callback function for 'idle-active' property change."""
+        # (3 Des 2026) stop() kini menyetel is_playing=False SEBELUM
+        # event idle datang — tanpa ini, flag gema stop() tidak
+        # termakan (badan di bawah tidak jalan kalau is_playing
+        # False) lalu basi dan bisa menelan kegagalan lagu BERIKUTNYA
+        # yang datang dalam 10 detik. Konsumsi di sini kalau
+        # is_playing sudah False; kalau masih True, blok P1 (B) di
+        # bawah yang menangani seperti biasa.
+        if (value is True and not self.is_playing
+                and getattr(self, "_expect_idle_from_stop", False)):
+            _age = time.time() - getattr(
+                self, "_expect_idle_from_stop_at", 0.0)
+            self._expect_idle_from_stop = False
+            if _age <= 10.0:
+                return
         if value is True and self.is_playing:
             # P1 (B): event idle pertama sesudah stop_for_replace()
             # adalah gema stop() yang disengaja (/n, /b, autoplay,
@@ -4428,6 +5076,10 @@ class Player(mpv.MPV):
                         return
                     except Exception as e:
                         print(f"[player] fallback unduh gagal: {e}")
+            # Lagu benar-benar berakhir (bukan fallback): hentikan
+            # unduhan progresif yang mungkin masih jalan supaya tidak
+            # mengunduh file lagu yang sudah selesai diputar.
+            self._stop_progressive()
             self.is_playing = False
 
             # Stop observing idle-active to prevent further triggers 
