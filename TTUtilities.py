@@ -807,6 +807,19 @@ class TTUtilities(TeamTalk):
             chunks.append(chunk)
         return chunks
 
+    def _send_help(self, user_id):
+        """Kirim daftar perintah ke PM pengguna. Dipakai /help di channel
+        maupun di PM — bantuan SELALU lewat PM supaya channel tidak
+        kebanjiran ~40 pesan (3 Des 2026: /help di channel sebelumnya
+        diam karena handler-nya cuma jalan untuk PM)."""
+        self.privateMessage(user_id, """TeamTalk Utilities
+                Oleh tim Blind Masters
+                https://blindmasters.org""")
+        self.privateMessage(user_id, "Perintah yang tersedia:")
+        for command, description in self.commands.items():
+            message = f"{command} : {description}"
+            self.privateMessage(user_id, message)
+
     def onCmdUserTextMessage(self, textmessage: TextMessage):
         print(f"Message received: {ttstr(textmessage.szMessage)} from {ttstr(textmessage.szFromUsername)}")
         blacklist = load_blacklist("blacklist.txt")
@@ -1161,16 +1174,15 @@ class TTUtilities(TeamTalk):
             self.handle_recent_history(textmessage)
         elif textmessage.szMessage.startswith(ttstr("/r ")):
             self.handle_play_from_history(textmessage)
+        elif textmessage.szMessage.startswith(ttstr("/help")) and textmessage.nMsgType != TextMsgType.MSGTYPE_USER:
+            # /help di channel: bantuan dikirim ke PM peminta (sama seperti
+            # /help di PM). Syarat != MSGTYPE_USER supaya /help di PM tidak
+            # terkirim dua kali (PM ditangani blok MSGTYPE_USER di bawah).
+            self._send_help(textmessage.nFromUserID)
         if textmessage.nMsgType==TextMsgType.MSGTYPE_USER:
             user_id = textmessage.nFromUserID
             if textmessage.szMessage.startswith(ttstr("/help")):
-                self.privateMessage(textmessage.nFromUserID, """TeamTalk Utilities
-                Oleh tim Blind Masters
-                https://blindmasters.org""")
-                self.privateMessage(textmessage.nFromUserID, "Perintah yang tersedia:")
-                for command, description in self.commands.items():
-                    message = f"{command} : {description}"
-                    self.privateMessage(textmessage.nFromUserID, message)
+                self._send_help(textmessage.nFromUserID)
             if not ttstr(textmessage.szMessage).startswith(("/", "+", "-", "'")):
                 if user_id not in self.user_translation_modes:
                     self.privateMessage(user_id, "Perintah tidak valid. Kirim /help untuk melihat daftar perintah.")
