@@ -2022,6 +2022,233 @@ def _deno_stream_url(video_id):
             "duration": data.get("duration_secs")}
 
 
+# Unduh stream pakai requests + cookies (3 Des 2026): googlevideo.com
+# dari IP datacenter Railway WAJIB pakai cookies + UA Chrome — mpv
+# tidak mengirim keduanya, jadi URL stream Deno yang valid pun sunyi
+# total saat distream langsung (mpv jalan, time-pos maju, nol suara;
+# file lokal TTS tetap bunyi). Pola ini meniru download_stream bot
+# Rust (engine.rs): cookies Netscape -> header Cookie, UA Chrome,
+# Range 8 MB (HTTP 206, resume per chunk, cek berhenti antar chunk).
+# Tanpa Range, googlevideo membatasi unduh penuh ke ~16-30 KB/dtk.
+
+_DOWNLOAD_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+_DOWNLOAD_CHUNK_RETRIES = 3
+_DOWNLOAD_TIMEOUT_SECS = 90
+
+
+def _parse_netscape_cookies(path):
+    """Baca cookies.txt format Netscape -> [(nama, nilai)].
+    Meniru parse_netscape_cookies bot Rust (engine.rs): baris # dilewati
+    (kecuali awalan #HttpOnly_ yang dibuang), butuh >=7 kolom tab,
+    hanya path root (/), cookie kedaluwarsa dilewati (expiry 0 = sesi,
+    dipakai), nama kosong dilewati, nama ganda: yang PERTAMA menang.
+    File tidak ada / tidak bisa dibaca -> [] (bukan error)."""
+    out = []
+    seen = set()
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+    except OSError:
+        return out
+    now = int(time.time())
+    for raw in text.splitlines():
+        line = raw[len("#HttpOnly_"):] if raw.startswith("#HttpOnly_") else raw
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 7:
+            continue
+        if cols[2].strip() != "/":
+            continue
+        try:
+            expiry = int(cols[4].strip())
+        except ValueError:
+            expiry = 0
+        if expiry > 0 and expiry < now:
+            continue
+        name = cols[5].strip()
+        value = cols[6].strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append((name, value))
+    return out
+
+
+def _build_cookie_header(cookies):
+    """Bangun nilai header Cookie: 'nama1=nilai1; nama2=nilai2'.
+    None kalau daftar kosong."""
+    if not cookies:
+        return None
+    return "; ".join(f"{n}={v}" for n, v in cookies)
+
+
+def _total_from_content_range(header):
+    """Total ukuran file dari 'Content-Range: bytes start-end/total'.
+    None kalau header tidak ada / tidak bisa diparse / total 0."""
+    if not header:
+        return None
+    try:
+        total = int(header.rsplit("/", 1)[1].strip())
+    except (ValueError, IndexError):
+        return None
+    return total if total > 0 else None
+
+
+def _download_chunk(session, url, cookie_header, start, end, tmp_path):
+    """Unduh satu chunk Range (bytes=start-end), append ke tmp_path.
+    Kembalikan (byte_tertulis, total_atau_None). Respons 200 = Range
+    diabaikan, bodi = file penuh (total None, pemanggil berhenti).
+    Respons 206 = chunk + total dari Content-Range. Status lain /
+    byte kurang / tanpa Content-Range -> raise RuntimeError."""
+    headers = {"Range": f"bytes={start}-{end}"}
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    resp = session.get(url, headers=headers, stream=True,
+                       timeout=_DOWNLOAD_TIMEOUT_SECS)
+    try:
+        status = resp.status_code
+        if status == 200:
+            n = 0
+            with open(tmp_path, "ab") as f:
+                for chunk in resp.iter_content(65536):
+                    if chunk:
+                        f.write(chunk)
+                        n += len(chunk)
+            return n, None
+        if status != 206:
+            raise RuntimeError(f"chunk {start}-{end}: HTTP {status}")
+        total = _total_from_content_range(
+            resp.headers.get("Content-Range"))
+        if total is None:
+            raise RuntimeError(f"chunk {start}-{end}: tanpa Content-Range")
+        expected = end - start + 1
+        cr = resp.headers.get("Content-Range", "")
+        try:
+            rng = cr.split(" ", 1)[1].split("/", 1)[0]
+            rs, re_ = rng.split("-", 1)
+            expected = int(re_) - int(rs) + 1
+        except (ValueError, IndexError):
+            pass
+        n = 0
+        with open(tmp_path, "ab") as f:
+            for chunk in resp.iter_content(65536):
+                if chunk:
+                    f.write(chunk)
+                    n += len(chunk)
+        if n != expected:
+            raise RuntimeError(
+                f"chunk {start}-{end}: hanya {n} dari {expected} byte")
+        return n, total
+    finally:
+        close = getattr(resp, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def _download_range(url, dest, cookie_header=None, stopped=None):
+    """Satu percobaan unduh Range: per chunk 8 MB (HTTP 206).
+    Total dibaca dari Content-Range chunk pertama (tanpa probe
+    terpisah). Tulis ke file .tmp unik lalu rename ke dest (file
+    setengah unduh tidak dipakai). stopped() dicek antar chunk dan
+    antar retry. Raise RuntimeError kalau gagal."""
+    dest_dir = os.path.dirname(dest)
+    if dest_dir:
+        os.makedirs(dest_dir, exist_ok=True)
+    tmp = f"{dest}.tmp{os.getpid()}-{time.time_ns()}"
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    except OSError:
+        pass
+    session = requests.Session()
+    session.headers.update({"User-Agent": _DOWNLOAD_UA})
+    downloaded = 0
+    total = None
+    try:
+        while True:
+            if stopped is not None and stopped():
+                raise RuntimeError("unduh dibatalkan")
+            if total is not None and downloaded >= total:
+                break
+            if total is None:
+                end = downloaded + _DOWNLOAD_CHUNK_BYTES - 1
+            else:
+                end = min(downloaded + _DOWNLOAD_CHUNK_BYTES - 1,
+                          total - 1)
+            last_err = ""
+            done = None
+            for _ in range(_DOWNLOAD_CHUNK_RETRIES):
+                if stopped is not None and stopped():
+                    raise RuntimeError("unduh dibatalkan")
+                try:
+                    done = _download_chunk(session, url, cookie_header,
+                                           downloaded, end, tmp)
+                    break
+                except Exception as e:
+                    # Error status HTTP (403/404/...) tidak berubah
+                    # kalau diulang — langsung gagal, jangan buang waktu.
+                    # Error lain (putus koneksi, timeout, byte kurang)
+                    # transient — boleh diulang (seperti bot Rust).
+                    msg = str(e)
+                    if ": HTTP " in msg:
+                        raise
+                    last_err = msg
+                    # Buang byte setengah chunk supaya chunk diulang utuh.
+                    try:
+                        with open(tmp, "r+b") as f:
+                            f.truncate(downloaded)
+                    except OSError:
+                        pass
+            if done is None:
+                raise RuntimeError(
+                    f"chunk {downloaded}-{end} gagal: {last_err}")
+            written, chunk_total = done
+            downloaded += written
+            if chunk_total is None:
+                break  # 200: file penuh sudah diterima.
+            total = chunk_total
+        if total is not None:
+            got = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+            if got != total:
+                raise RuntimeError(f"ukuran file {got} != {total}")
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def download_stream_file(url, dest, cookies_path=None, stopped=None):
+    """Unduh URL stream ke file dest (Range 8 MB, cookies + UA Chrome).
+    Percobaan 1: DENGAN cookies (dari cookies_path format Netscape).
+    Gagal -> percobaan 2: TANPA cookies. Kembalikan dest kalau berhasil.
+    Raise (error percobaan terakhir) kalau dua-duanya gagal. File
+    setengah unduh tidak pernah tertulis ke dest."""
+    cookie_header = None
+    if cookies_path:
+        cookie_header = _build_cookie_header(
+            _parse_netscape_cookies(cookies_path))
+    if cookie_header:
+        try:
+            return _download_range(url, dest, cookie_header, stopped)
+        except Exception as e:
+            if stopped is not None and stopped():
+                raise
+            print(f"[download] unduh dengan cookies gagal ({e}); "
+                  "coba tanpa cookies")
+    return _download_range(url, dest, None, stopped)
+
+
 def _read_visitor_data_from_cookies():
     """Baca VISITOR_INFO1_LIVE (visitor_data) dari cookies.txt saat runtime.
 
@@ -3729,14 +3956,32 @@ class Player(mpv.MPV):
                     with self._prefetch_lock:
                         if vid in self._prefetched:
                             continue
-                    self._prefetch_ydl.download([link])
-                    cands = sorted(glob.glob(os.path.join(
-                        _PREFETCH_CACHE_DIR, f"{vid}.*")))
-                    if not cands:
-                        print(f"[prefetch] file {vid} tidak ketemu "
-                              f"sesudah unduh")
-                        continue
-                    local = cands[-1]
+                    # Jalur utama (3 Des 2026): unduh dari URL stream
+                    # Deno pakai requests + cookies (yt-dlp 403 dari
+                    # IP Railway). Gagal -> yt-dlp seperti semula.
+                    local = None
+                    try:
+                        _info = self._extract_stream_info(link)
+                        _url = _info.get("url") if isinstance(_info, dict) else None
+                    except Exception as e:
+                        print(f"[prefetch] ekstrak URL gagal {vid} ({e})")
+                        _url = None
+                    if _url:
+                        _dest = os.path.join(_PREFETCH_CACHE_DIR, f"{vid}.m4a")
+                        try:
+                            download_stream_file(_url, _dest, _COOKIES_PATH)
+                            local = _dest
+                        except Exception as e:
+                            print(f"[prefetch] unduh Deno gagal {vid} ({e}); fallback yt-dlp")
+                    if local is None:
+                        self._prefetch_ydl.download([link])
+                        cands = sorted(glob.glob(os.path.join(
+                            _PREFETCH_CACHE_DIR, f"{vid}.*")))
+                        if not cands:
+                            print(f"[prefetch] file {vid} tidak ketemu "
+                                  f"sesudah unduh")
+                            continue
+                        local = cands[-1]
                     with self._prefetch_lock:
                         self._prefetched[vid] = {
                             "file": local, "title": title,
@@ -3866,29 +4111,69 @@ class Player(mpv.MPV):
                 direct_link = _pref["file"]
                 self._media_title = info['title']
             else:
-                # Jalur biasa: ekstrak URL stream (pakai cache fix 3).
-                # P2: kalau ekstraksi lambat (>5 detik), beri tahu
-                # peminta musik sekali lewat PM (timer latar —
-                # dibatalkan kalau ekstraksi selesai duluan) supaya
-                # dia tahu bot sedang bekerja, bukan mati.
+                # Jalur biasa: ekstrak URL stream (pakai cache fix 3),
+                # lalu UNDUH DULU file-nya baru putar file lokal (3 Des
+                # 2026). googlevideo dari IP Railway WAJIB cookies —
+                # mpv tidak mengirimnya, jadi stream langsung sunyi
+                # total walau URL-nya valid. Cara ini meniru
+                # MediaStreamer/bot Rust yang terbukti jalan.
+                # P2: kalau ekstraksi + unduhan lambat (>5 detik), beri
+                # tahu peminta musik sekali lewat PM (timer latar —
+                # dibatalkan kalau sudah selesai) supaya dia tahu bot
+                # sedang bekerja, bukan mati.
                 _slow_timer = threading.Timer(
                     5.0, lambda: self._notify_status("extract_slow"))
                 _slow_timer.daemon = True
                 _slow_timer.start()
                 try:
                     info = self._extract_stream_info(link)
+                    # Pengaman: kalau yang diekstrak ternyata playlist/channel (mis.
+                    # lewat /u dengan tautan channel), ambil video pertamanya saja
+                    # supaya tidak mengekstrak puluhan video dan tidak bunyi.
+                    if info.get('_type') == 'playlist' and info.get('entries'):
+                        first = next((e for e in info['entries'] if e), None)
+                        if first:
+                            info = first
+                    direct_link = info['url']
+                    self._media_title = info['title']
+                    print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
+                    # UNDUH DULU: unduh media dari URL stream (Deno)
+                    # pakai requests + cookies + UA Chrome, lalu putar
+                    # file lokal. Gagal -> stream langsung seperti
+                    # semula (fallback lama di bawah + _on_idle_active).
+                    # Radio / stream audio langsung dilewati: tak
+                    # berujung, tidak bisa diunduh (sama seperti
+                    # _play_downloaded).
+                    if not is_radio and not _is_direct_audio_link(link):
+                        _vid = _video_id_from_link(link) or (info.get("id") or "")
+                        _ext = info.get("ext") or "m4a"
+                        _dest = (f"/tmp/ttutils-audio-{_vid}.{_ext}" if _vid
+                                 else "/tmp/ttutils-audio.m4a")
+                        try:
+                            # Hapus file lagu sebelumnya (unduh-dulu)
+                            # supaya /tmp tidak penuh; juga hapus dest
+                            # lama supaya tidak dikira hasil unduhan baru.
+                            if self._downloaded_file and os.path.exists(self._downloaded_file):
+                                try:
+                                    os.remove(self._downloaded_file)
+                                except OSError:
+                                    pass
+                                self._downloaded_file = None
+                            if os.path.exists(_dest):
+                                try:
+                                    os.remove(_dest)
+                                except OSError:
+                                    pass
+                            download_stream_file(direct_link, _dest, _COOKIES_PATH)
+                            print(f"[player] memutar file lokal (unduh-dulu): {_dest}")
+                            self._downloaded_file = _dest
+                            direct_link = _dest
+                            info = dict(info)
+                            info["protocol"] = "file"
+                        except Exception as e:
+                            print(f"[player] unduh-dulu gagal ({e}); stream langsung")
                 finally:
                     _slow_timer.cancel()
-                # Pengaman: kalau yang diekstrak ternyata playlist/channel (mis.
-                # lewat /u dengan tautan channel), ambil video pertamanya saja
-                # supaya tidak mengekstrak puluhan video dan tidak bunyi.
-                if info.get('_type') == 'playlist' and info.get('entries'):
-                    first = next((e for e in info['entries'] if e), None)
-                    if first:
-                        info = first
-                direct_link = info['url']
-                self._media_title = info['title']
-                print(f"[player] stream URL len={len(direct_link) if direct_link else 0} proto={info.get('protocol')} ext={info.get('ext')}")
             self.is_playing = True
             # Watchdog: lagu baru mulai — reset deteksi macet (posisi
             # terakhir + penanda sudah-skip; penghitung skip beruntun
@@ -4014,15 +4299,32 @@ class Player(mpv.MPV):
         # dia tahu bot sedang bekerja, bukan mati.
         self._notify_status("fallback_download")
         try:
-            self.download_ydl.download([link])
-            # Cari file hasil unduhan (ekstensi mengikuti format yang didapat).
-            video_id = info.get('id') or ''
-            candidates = sorted(glob.glob(f'/tmp/ttutils-audio-{video_id}.*'))
-            if not candidates:
-                candidates = sorted(glob.glob('/tmp/ttutils-audio-*'))
-            if not candidates:
-                raise RuntimeError('file audio hasil unduhan tidak ketemu')
-            local_file = candidates[-1]
+            # Jalur utama (3 Des 2026): unduh dari URL stream (Deno)
+            # pakai requests + cookies + UA Chrome, lalu putar file
+            # lokal. googlevideo dari IP Railway WAJIB cookies — mpv
+            # tidak mengirimnya, yt-dlp kena 403. Gagal -> yt-dlp
+            # seperti semula.
+            video_id = (info or {}).get('id') or _video_id_from_link(link) or ''
+            stream_url = (info or {}).get('url') or ''
+            local_file = None
+            if stream_url:
+                ext = (info or {}).get('ext') or 'm4a'
+                dest = (f'/tmp/ttutils-audio-{video_id}.{ext}' if video_id
+                        else '/tmp/ttutils-audio.m4a')
+                try:
+                    download_stream_file(stream_url, dest, _COOKIES_PATH)
+                    local_file = dest
+                except Exception as e:
+                    print(f"[player] unduh Deno gagal ({e}); fallback yt-dlp")
+            if local_file is None:
+                self.download_ydl.download([link])
+                # Cari file hasil unduhan (ekstensi mengikuti format yang didapat).
+                candidates = sorted(glob.glob(f'/tmp/ttutils-audio-{video_id}.*'))
+                if not candidates:
+                    candidates = sorted(glob.glob('/tmp/ttutils-audio-*'))
+                if not candidates:
+                    raise RuntimeError('file audio hasil unduhan tidak ketemu')
+                local_file = candidates[-1]
             self._downloaded_file = local_file
             print(f"[player] memutar file lokal: {local_file}")
             # Reset waktu mulai supaya kalau file lokal ini selesai diputar,
