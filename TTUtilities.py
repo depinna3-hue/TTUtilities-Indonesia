@@ -2891,6 +2891,12 @@ class TTUtilities(TeamTalk):
             self.privateMessage(textmessage.nFromUserID, "Maaf, kamu tidak ada di channel yang sama")
             return
         self._last_music_requester_id = textmessage.nFromUserID
+        # Balas CEPAT begitu /n diterima, JANGAN tunggu lagu bunyi:
+        # selama ini "Memutar: ..." baru terkirim sesudah play_stream
+        # selesai (bisa 27 detik pas lagu berikutnya lama dimuat),
+        # jadi Emon pencet /n lagi dan antreannya numpuk (spam).
+        # Ack ini cuma penanda "sudah diterima, lagi diproses".
+        self.privateMessage(textmessage.nFromUserID, "Oke, ganti ke lagu berikutnya ya, sebentar... 🎵")
 
         def play_next_track():
             # N memakai daftar milik yang memerintah (per pengguna).
