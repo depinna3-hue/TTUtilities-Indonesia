@@ -1,3 +1,10 @@
+New in version 2.2.5:
+* Musik: unduh-dulu + pemutaran progresif (daemon Deno persisten), validasi file prefetch (tolak file HTML + file m4a terpotong, cek atom MP4 utuh), /p khusus musik (video dialihkan ke /video), /video coba hasil berikut kalau video tidak tersedia, /sv ganti layanan (yt/ytm).
+* /help di PM dikirim gabungan per baris utuh (<=500 karakter, ~16 PM) supaya tidak kena batas banjir; /help di channel tetap diam.
+* /n langsung balas "Oke, ganti ke lagu berikutnya ya" sebelum lagu dimuat, jadi tidak terasa lambat.
+* Admin server otomatis: seluruh admin server TeamTalk otomatis jadi admin bot tanpa harus didaftarkan dulu (cek USERTYPE_ADMIN tiap perintah); admin robot tambahan tetap bisa ditambah lewat TT_ADMINS.
+* TTS: pengaturan tahan restart (tts_settings.json), pengumuman /p dibacakan SEBELUM musik mulai.
+* Perintah baru: /video, /sv. Filter kata kasar (blacklist 201 kata, peringatan 1-2, tendang ke-3) dan filter Live Ngamen tetap aktif.
 New in version 2.2.4:
 * Auto-update + auto-restart: the bot checks GitHub every 6 hours (and once when it joins its channel). When a new version is found, it announces it in the channel, downloads it in the background, and restarts automatically once no song is playing (never in the middle of a song). Your config.ini, cookies.txt, blacklist.txt and files/ folder are never overwritten.
 * Kill switch: set the environment variable TT_AUTO_UPDATE=0 (or auto_update=0 in the [bot] section of config.ini) to disable auto-update completely - the bot will never check, download or restart on its own. Default is ON for GitHub users; the Istana Immortal bot keeps it OFF and stays manual.
