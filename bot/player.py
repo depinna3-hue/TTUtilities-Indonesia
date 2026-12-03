@@ -8,6 +8,7 @@ import random
 import re
 import requests
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -2439,6 +2440,53 @@ def download_stream_file(url, dest, cookies_path=None, stopped=None):
     return _download_range(url, dest, None, stopped)
 
 
+def _mp4_atoms_complete(path):
+    """Apakah struktur atom MP4/m4a file ini utuh (tidak terpotong)?
+    Parse atom tingkat atas (ftyp/moov/free/mdat/...); kalau ada atom
+    yang ukurannya melewati ujung file, file terpotong -> False.
+    Cuma baca header atom (seek, bukan isi audio) jadi cepat.
+    Dipakai _is_valid_audio_file: file m4a ber-header ftyp valid tapi
+    mdat tidak lengkap bikin mpv berhenti 0,1 detik (3 Des 2026:
+    'Hapus Aku' + 'Kalah Untuk Menang' loncat begitu) — cek magic
+    bytes saja tidak bisa menangkapnya. File tanpa mdat juga False
+    (tidak ada data audio yang bisa diputar)."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, 'rb') as f:
+            off = 0
+            seen_mdat = False
+            while off + 8 <= size:
+                f.seek(off)
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    return False
+                atom_size = struct.unpack('>I', hdr[0:4])[0]
+                atom_type = hdr[4:8]
+                if atom_size == 1:  # 64-bit largesize
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        return False
+                    atom_size = struct.unpack('>Q', ext)[0]
+                    hdr_len = 16
+                elif atom_size == 0:  # sampai ujung file
+                    atom_size = size - off
+                    hdr_len = 8
+                else:
+                    hdr_len = 8
+                if atom_size < hdr_len:
+                    return False
+                if off + atom_size > size:
+                    return False
+                if atom_type == b'mdat':
+                    seen_mdat = True
+                off += atom_size
+                if off >= size:
+                    break
+            return seen_mdat
+    except OSError:
+        return False
+
+
 def _is_valid_audio_file(path):
     """Apakah file ini audio yang bisa diputar mpv (bukan halaman HTML
     error / file kosong)? googlevideo kadang membalas URL stream yang
@@ -2461,9 +2509,11 @@ def _is_valid_audio_file(path):
         # Halaman HTML error (boleh ada spasi/baris kosong di depan).
         if head.lstrip()[:1] == b'<':
             return False
-        # mp4/m4a: 4 byte ukuran kotak + 'ftyp' di offset 4.
+        # mp4/m4a: 4 byte ukuran kotak + 'ftyp' di offset 4. Header
+        # saja tidak cukup — file kepotong ber-header valid lolos
+        # (3 Des 2026); verifikasi juga struktur atom-nya utuh.
         if len(head) >= 8 and head[4:8] == b'ftyp':
-            return True
+            return _mp4_atoms_complete(path)
         if head[:3] == b'ID3' or head[:2] in (b'\xff\xfb', b'\xff\xf3',
                                              b'\xff\xf2'):
             return True
