@@ -2439,6 +2439,45 @@ def download_stream_file(url, dest, cookies_path=None, stopped=None):
     return _download_range(url, dest, None, stopped)
 
 
+def _is_valid_audio_file(path):
+    """Apakah file ini audio yang bisa diputar mpv (bukan halaman HTML
+    error / file kosong)? googlevideo kadang membalas URL stream yang
+    bermasalah dengan HTTP 200 + halaman HTML — unduhan 'berhasil'
+    tapi isinya bukan audio; mpv gagal memuatnya diam-diam lalu lagu
+    berhenti setelah 0,1 detik (3 Des 2026: 'Terbaik Selamanya' dan
+    'Pilu Terbalut Rindu' loncat begitu). Cek ukuran + magic bytes:
+    ftyp (mp4/m4a), ID3/FF FB (mp3), OggS (ogg/opus), EBML (webm),
+    RIFF (wav). Kembalikan False kalau file tidak ada / kosong /
+    HTML / format tidak dikenal."""
+    try:
+        if not path or not os.path.exists(path):
+            return False
+        if os.path.getsize(path) < 1024:
+            return False
+        with open(path, 'rb') as f:
+            head = f.read(12)
+        if not head:
+            return False
+        # Halaman HTML error (boleh ada spasi/baris kosong di depan).
+        if head.lstrip()[:1] == b'<':
+            return False
+        # mp4/m4a: 4 byte ukuran kotak + 'ftyp' di offset 4.
+        if len(head) >= 8 and head[4:8] == b'ftyp':
+            return True
+        if head[:3] == b'ID3' or head[:2] in (b'\xff\xfb', b'\xff\xf3',
+                                             b'\xff\xf2'):
+            return True
+        if head[:4] == b'OggS':
+            return True
+        if head[:4] == b'\x1a\x45\xdf\xa3':
+            return True
+        if head[:4] == b'RIFF':
+            return True
+        return False
+    except OSError:
+        return False
+
+
 # Pemutaran progresif (3 Des 2026 — Emon: "bebas yang penting dia
 # cepat"). AKAR LAMBAT: play_stream mengunduh SELURUH file secara
 # sinkron baru memutar — lagu 5 menit cuma ~2 detik, tapi video 2 jam
@@ -4546,13 +4585,30 @@ class Player(mpv.MPV):
                         _dest = os.path.join(_PREFETCH_CACHE_DIR, f"{vid}.m4a")
                         try:
                             download_stream_file(_url, _dest, _COOKIES_PATH)
-                            local = _dest
+                            # P3 (3 Des 2026): unduhan 'berhasil' belum
+                            # tentu audio — googlevideo kadang balas 200
+                            # + halaman HTML; file begitu bikin mpv gagal
+                            # diam-diam (lagu berhenti 0,1 detik). Kalau
+                            # bukan audio valid, buang dan coba yt-dlp.
+                            if not _is_valid_audio_file(_dest):
+                                print(f"[prefetch] file {vid} bukan audio "
+                                      f"valid; coba yt-dlp")
+                                try:
+                                    os.remove(_dest)
+                                except OSError:
+                                    pass
+                            else:
+                                local = _dest
                         except Exception as e:
                             print(f"[prefetch] unduh Deno gagal {vid} ({e}); fallback yt-dlp")
                     if local is None:
                         self._prefetch_ydl.download([link])
                         cands = sorted(glob.glob(os.path.join(
                             _PREFETCH_CACHE_DIR, f"{vid}.*")))
+                        # Cuma file audio valid yang boleh dicatat siap;
+                        # file HTML/kosong dibuang supaya tidak dipakai.
+                        cands = [c for c in cands
+                                 if _is_valid_audio_file(c)]
                         if not cands:
                             print(f"[prefetch] file {vid} tidak ketemu "
                                   f"sesudah unduh")
@@ -4702,7 +4758,13 @@ class Player(mpv.MPV):
             # buffering jaringan (~2-5 detik). Lagu /p pertama (belum
             # ada prefetch) tetap lewat jalur stream di bawah.
             _pref = self._take_prefetched(_video_id_from_link(link))
-            if _pref and os.path.exists(_pref["file"]):
+            # P3 (3 Des 2026): file prefetch harus audio valid — file
+            # HTML/kosong (dari unduhan yang 'berhasil' tapi isinya
+            # halaman error) bikin mpv gagal diam-diam, lagu berhenti
+            # 0,1 detik lalu loncat. Kalau tidak valid, abaikan prefetch
+            # dan jatuh ke jalur biasa (ekstrak + unduh-dulu).
+            if _pref and os.path.exists(_pref["file"]) and \
+                    _is_valid_audio_file(_pref["file"]):
                 print(f"[player] putar file prefetch: {_pref['file']}")
                 info = {"id": _pref.get("id", ""),
                         "title": _pref.get("title", ""),
@@ -4940,6 +5002,22 @@ class Player(mpv.MPV):
             # seperti semula.
             video_id = (info or {}).get('id') or _video_id_from_link(link) or ''
             stream_url = (info or {}).get('url') or ''
+            # P3 (3 Des 2026): lagu dari prefetch tidak membawa URL
+            # (info['url'] kosong) — langsung ke yt-dlp berarti 403
+            # pasti. Ekstrak ulang dulu lewat Deno (cache URL 6 jam
+            # bikin ini cepat) supaya fallback benar-benar punya
+            # kesempatan kedua.
+            if not stream_url:
+                try:
+                    _fresh = self._extract_stream_info(link)
+                    if isinstance(_fresh, dict) and _fresh.get('url'):
+                        stream_url = _fresh['url']
+                        info = dict(info or {})
+                        info['url'] = stream_url
+                        if _fresh.get('ext'):
+                            info['ext'] = _fresh['ext']
+                except Exception as e:
+                    print(f"[player] ekstrak ulang URL gagal ({e})")
             local_file = None
             if stream_url:
                 ext = (info or {}).get('ext') or 'm4a'
@@ -4947,6 +5025,11 @@ class Player(mpv.MPV):
                         else '/tmp/ttutils-audio.m4a')
                 try:
                     download_stream_file(stream_url, dest, _COOKIES_PATH)
+                    # P3: unduhan 'berhasil' belum tentu audio (200 +
+                    # halaman HTML). Kalau bukan audio valid, anggap
+                    # gagal dan coba yt-dlp.
+                    if not _is_valid_audio_file(dest):
+                        raise RuntimeError('file hasil unduh bukan audio valid')
                     local_file = dest
                 except Exception as e:
                     print(f"[player] unduh Deno gagal ({e}); fallback yt-dlp")
@@ -4956,6 +5039,9 @@ class Player(mpv.MPV):
                 candidates = sorted(glob.glob(f'/tmp/ttutils-audio-{video_id}.*'))
                 if not candidates:
                     candidates = sorted(glob.glob('/tmp/ttutils-audio-*'))
+                # Cuma file audio valid yang boleh diputar.
+                candidates = [c for c in candidates
+                              if _is_valid_audio_file(c)]
                 if not candidates:
                     raise RuntimeError('file audio hasil unduhan tidak ketemu')
                 local_file = candidates[-1]

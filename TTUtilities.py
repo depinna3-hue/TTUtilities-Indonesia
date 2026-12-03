@@ -3562,23 +3562,14 @@ class TTUtilities(TeamTalk):
         return self._next_different_index(allow_played=False)
 
     def _on_player_status(self, kind):
-        """P2: Player memberi tahu (sekali per lagu) — kirim PM singkat
-        ke peminta musik supaya dia tahu bot sedang bekerja, bukan
-        mati. Dipanggil dari thread Player/mpv/timer; privateMessage
-        aman dari thread latar (pola yang sama seperti watchdog)."""
-        try:
-            user_id = getattr(self, "_last_music_requester_id", None)
-            if not user_id:
-                return
-            if kind == "fallback_download":
-                text = "Lagu ini gagal dimuat langsung, gue unduh dulu sebentar ya, sabar 🎵"
-            elif kind == "extract_slow":
-                text = "Lagi nyiapin lagunya, bentar ya 🎵"
-            else:
-                return
-            self.privateMessage(user_id, text)
-        except Exception as e:
-            print(f"[player-status] PM gagal ({e})")
+        """P2: Player memberi tahu (sekali per lagu) — DULU kirim PM
+        singkat ke peminta musik ('Lagu ini gagal dimuat langsung,
+        gue unduh dulu...' / 'Lagi nyiapin lagunya...').
+        DIMATIKAN 3 Des 2026 (aturan Emon: PM pribadi CUMA saat
+        memutar 'Lagi muter' — jangan PM kalau lagu gagal dimuat).
+        Fungsi dibiarkan (dipanggil Player) tapi tidak mengirim apa-apa.
+        """
+        return
 
     def _on_watchdog_stuck(self):
         """Watchdog: lagu macet (time-pos diam >30 detik). Radio macet
